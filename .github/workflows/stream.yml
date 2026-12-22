@@ -47,7 +47,7 @@ jobs:
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
 
-          const TARGET_URL = 'https://web.facebook.com/100087996547251/videos/1223426113581975/';
+          const TARGET_URL = 'https://web.facebook.com/61582753613414/videos/1575311851075067/?rdid=VyfvoZU3kYqOuOAa#';
 
           function normalizeCookies(rawJson) {
             if (!rawJson || !rawJson.trim()) return [];
