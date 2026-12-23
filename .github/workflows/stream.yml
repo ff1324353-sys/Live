@@ -17,6 +17,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y software-properties-common || true
           sudo add-apt-repository -y universe || true
@@ -35,7 +36,14 @@ jobs:
       - name: Start Virtual Display & Stream
         env:
           FB_COOKIES: ${{ secrets.FB_COOKIES }}
+          FB_KEY: ${{ secrets.FB_KEY }}
         run: |
+          set -euo pipefail
+          if [ -z "${FB_KEY:-}" ]; then
+            echo "[FATAL]: FB_KEY secret is empty."
+            exit 1
+          fi
+
           Xvfb :99 -screen 0 1280x720x24 > /dev/null 2>&1 &
           export DISPLAY=:99
 
@@ -43,6 +51,7 @@ jobs:
           pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
+          pactl set-sink-mute virtual_speaker 0 || true
 
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
@@ -159,7 +168,7 @@ jobs:
                         width: 1280px !important;
                         height: 720px !important;
                         max-width: 1280px !important;
-                        max-height: 720px !important;
+                        max-height: 1280px !important;
                         z-index: 2147483647 !important;
                         background: #000 !important;
                         object-fit: contain !important;
@@ -254,6 +263,7 @@ jobs:
                       frameIdx,
                       videos: videos.length,
                       paused: videos.map((v) => v.paused),
+                      muted: videos.map((v) => v.muted),
                       currentTimes: videos.map((v) => Number((v.currentTime || 0).toFixed(2))),
                       readyStates: videos.map((v) => v.readyState)
                     };
@@ -321,6 +331,9 @@ jobs:
           cat launch.log || true
           echo "======================"
 
+          CLEAN_KEY=$(printf '%s' "${FB_KEY}" | tr -d '[:space:]')
+          export RTMP_URL="rtmps://live-api-s.facebook.com:443/rtmp/${CLEAN_KEY}"
+
           cat << 'FFEOF' > run_stream.sh
           #!/usr/bin/env bash
           while true; do
@@ -344,11 +357,12 @@ jobs:
               -user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" \
               -rtmp_live live \
               -flvflags no_duration_filesize \
-              -f flv "rtmps://live-api-s.facebook.com:443/rtmp/${{ secrets.FB_KEY }}" || true
+              -f flv "${RTMP_URL}" || true
             WAIT_SEC=$((3 + RANDOM % 4))
             echo "Stream ended or dropped, reconnecting in ${WAIT_SEC}s..."
             sleep "${WAIT_SEC}"
           done
           FFEOF
+          chmod +x run_stream.sh
 
           bash run_stream.sh
