@@ -55,6 +55,7 @@ jobs:
 
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
+          const { exec } = require('child_process');
 
           const TARGET_URL = 'https://web.facebook.com/61582753613414/videos/1748742239969111/?rdid=ZhmdCq6Hu48NfMjC#';
           const INTRO_MS = 360 * 1000; // 6 minutes
@@ -107,142 +108,30 @@ jobs:
             const context = browser.defaultBrowserContext();
             await context.overridePermissions('https://www.facebook.com', ['notifications']).catch(() => {});
 
-            const page = await browser.newPage();
-            await page.setViewport({ width: 1280, height: 720 });
-            await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
-            page.setDefaultTimeout(25000);
-            page.setDefaultNavigationTimeout(45000);
-
-            page.on('console', (msg) => {
-              console.log('[PAGE CONSOLE]:', msg.text());
-            });
-            page.on('pageerror', (err) => {
-              console.log('[PAGE ERROR]:', err.message);
-            });
-
-            browser.on('targetcreated', async (target) => {
-              if (target.type() === 'page') {
-                const newPage = await target.page();
-                if (newPage && newPage !== page) {
-                  await newPage.close().catch(() => {});
-                }
-              }
-            });
-
-            await page.evaluateOnNewDocument(() => {
-              window.open = function () { return null; };
-            });
-
-            try {
-              const cookies = normalizeCookies(process.env.FB_COOKIES || '');
-              if (cookies.length > 0) {
-                await page.setCookie(...cookies);
-                console.log('[AUTH]: Loaded', cookies.length, 'Facebook cookies.');
-              } else {
-                console.log('[AUTH]: FB_COOKIES secret is empty or invalid.');
-              }
-            } catch (e) {
-              console.log('[AUTH ERROR]: Failed to parse/set FB_COOKIES ->', e.message);
-            }
-
-            async function applyFullscreenLayout() {
-              const elapsed = Date.now() - START_TS;
-              const isIntroActive = elapsed < INTRO_MS;
-
-              for (const frame of page.frames()) {
-                await frame.evaluate(async (introActive) => {
-                  window.open = function () { return null; };
-
-                  const styleId = 'fb-fullscreen-only-style';
-                  if (!document.getElementById(styleId)) {
-                    const style = document.createElement('style');
-                    style.id = styleId;
-                    style.textContent = `
-                      html, body {
-                        margin: 0 !important;
-                        padding: 0 !important;
-                        width: 1280px !important;
-                        height: 720px !important;
-                        overflow: hidden !important;
-                        background: #000 !important;
-                      }
-                      video {
-                        position: fixed !important;
-                        top: 0 !important;
-                        left: 0 !important;
-                        width: 1280px !important;
-                        height: 720px !important;
-                        max-width: 1280px !important;
-                        max-height: 1280px !important;
-                        z-index: 2147483645 !important;
-                        background: #000 !important;
-                        object-fit: contain !important;
-                      }
-                    `;
-                    (document.head || document.documentElement).appendChild(style);
-                  }
-
-                  const videos = Array.from(document.querySelectorAll('video'));
-                  for (const v of videos) {
-                    v.muted = introActive ? true : false;
-                    v.volume = introActive ? 0.0 : 1.0;
-                    v.controls = false;
-                    v.preload = 'auto';
-                    v.playbackRate = 1.0;
-                    v.disablePictureInPicture = true;
-                    v.style.display = 'block';
-                    v.style.visibility = 'visible';
-                    v.style.opacity = '1';
-                    v.style.position = 'fixed';
-                    v.style.top = '0';
-                    v.style.left = '0';
-                    v.style.width = '1280px';
-                    v.style.height = '720px';
-                    v.style.zIndex = '2147483645';
-                    v.style.objectFit = 'contain';
-                    try {
-                      if (!document.fullscreenElement && typeof v.requestFullscreen === 'function') {
-                        await v.requestFullscreen().catch(() => {});
-                      }
-                    } catch (e) {}
-                    try {
-                      if (v.paused || v.ended) {
-                        await v.play();
-                      }
-                    } catch (e) {}
-                  }
-                }, isIntroActive).catch(() => {});
-              }
-
-              await page.evaluate((introActive, remainingMs) => {
-                const id = 'robo-intro-overlay';
-                let canvas = document.getElementById(id);
-                window.__roboRemainingMs = Math.max(0, remainingMs);
-
-                if (!introActive) {
-                  if (canvas) canvas.remove();
-                  if (window.__roboTimer) {
-                    clearInterval(window.__roboTimer);
-                    window.__roboTimer = null;
-                  }
-                  return;
-                }
-
-                if (!canvas) {
-                  canvas = document.createElement('canvas');
-                  canvas.id = id;
-                  canvas.width = 1280;
-                  canvas.height = 720;
-                  canvas.style.cssText = 'position:fixed;inset:0;width:1280px;height:720px;z-index:2147483647;background:#050814;pointer-events:none;';
-                  (document.documentElement || document.body).appendChild(canvas);
-
+            // Tab 1: Robo Intro Animation (covers 100% of screen for first 6 minutes)
+            const roboPage = await browser.newPage();
+            await roboPage.setViewport({ width: 1280, height: 720 });
+            await roboPage.setContent(`
+              <!doctype html>
+              <html>
+              <head>
+                <style>
+                  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#050814; }
+                  canvas { display:block; width:1280px; height:720px; }
+                </style>
+              </head>
+              <body>
+                <canvas id="c" width="1280" height="720"></canvas>
+                <script>
+                  const canvas = document.getElementById('c');
                   const ctx = canvas.getContext('2d');
+                  const endAt = Date.now() + ${INTRO_MS};
                   let t = 0;
-                  window.__roboTimer = setInterval(() => {
-                    t += 0.08;
-                    const remSec = Math.ceil((window.__roboRemainingMs || 0) / 1000);
-                    const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
-                    const ss = String(remSec % 60).padStart(2, '0');
+                  function loop() {
+                    t += 0.05;
+                    const rem = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+                    const mm = String(Math.floor(rem / 60)).padStart(2, '0');
+                    const ss = String(rem % 60).padStart(2, '0');
 
                     ctx.fillStyle = '#050814';
                     ctx.fillRect(0, 0, 1280, 720);
@@ -287,15 +176,115 @@ jobs:
                     }
 
                     ctx.fillStyle = '#e2e8f0';
-                    ctx.font = 'bold 34px sans-serif';
+                    ctx.font = 'bold 36px sans-serif';
                     ctx.textAlign = 'center';
                     ctx.fillText('LIVE STARTING SOON', cx, 595);
                     ctx.fillStyle = '#00e5ff';
-                    ctx.font = '600 24px sans-serif';
-                    ctx.fillText(`ROBO STANDBY • ${mm}:${ss} • AUDIO MUTED`, cx, 642);
-                  }, 50);
+                    ctx.font = '600 26px sans-serif';
+                    ctx.fillText('ROBO STANDBY • ' + mm + ':' + ss + ' • AUDIO MUTED', cx, 645);
+
+                    requestAnimationFrame(loop);
+                  }
+                  loop();
+                </script>
+              </body>
+              </html>
+            `);
+            await roboPage.bringToFront().catch(() => {});
+            console.log('[ROBO INTRO]: Started 6-minute fullscreen robo animation tab.');
+
+            // Tab 2: Facebook Live Match (loaded in background, muted during first 6 min)
+            const page = await browser.newPage();
+            await page.setViewport({ width: 1280, height: 720 });
+            await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
+            page.setDefaultTimeout(25000);
+            page.setDefaultNavigationTimeout(45000);
+
+            page.on('console', (msg) => console.log('[PAGE CONSOLE]:', msg.text()));
+            page.on('pageerror', (err) => console.log('[PAGE ERROR]:', err.message));
+
+            browser.on('targetcreated', async (target) => {
+              if (target.type() === 'page') {
+                const newPage = await target.page();
+                if (newPage && newPage !== page && newPage !== roboPage) {
+                  await newPage.close().catch(() => {});
                 }
-              }, isIntroActive, INTRO_MS - elapsed).catch(() => {});
+              }
+            });
+
+            await page.evaluateOnNewDocument(() => {
+              window.open = function () { return null; };
+            });
+
+            try {
+              const cookies = normalizeCookies(process.env.FB_COOKIES || '');
+              if (cookies.length > 0) {
+                await page.setCookie(...cookies);
+                console.log('[AUTH]: Loaded', cookies.length, 'Facebook cookies.');
+              } else {
+                console.log('[AUTH]: FB_COOKIES secret is empty or invalid.');
+              }
+            } catch (e) {
+              console.log('[AUTH ERROR]: Failed to parse/set FB_COOKIES ->', e.message);
+            }
+
+            async function applyFullscreenLayout() {
+              const introActive = (Date.now() - START_TS) < INTRO_MS;
+              for (const frame of page.frames()) {
+                await frame.evaluate(async (mutedState, goFullscreen) => {
+                  window.open = function () { return null; };
+
+                  const styleId = 'fb-fullscreen-only-style';
+                  if (!document.getElementById(styleId)) {
+                    const style = document.createElement('style');
+                    style.id = styleId;
+                    style.textContent = `
+                      html, body {
+                        margin: 0 !important;
+                        padding: 0 !important;
+                        width: 1280px !important;
+                        height: 720px !important;
+                        overflow: hidden !important;
+                        background: #000 !important;
+                      }
+                      video {
+                        position: fixed !important;
+                        top: 0 !important;
+                        left: 0 !important;
+                        width: 1280px !important;
+                        height: 720px !important;
+                        max-width: 1280px !important;
+                        max-height: 1280px !important;
+                        z-index: 2147483647 !important;
+                        background: #000 !important;
+                        object-fit: contain !important;
+                      }
+                    `;
+                    (document.head || document.documentElement).appendChild(style);
+                  }
+
+                  const videos = Array.from(document.querySelectorAll('video'));
+                  for (const v of videos) {
+                    v.muted = mutedState;
+                    v.volume = mutedState ? 0.0 : 1.0;
+                    v.controls = false;
+                    v.preload = 'auto';
+                    v.playbackRate = 1.0;
+                    v.disablePictureInPicture = true;
+                    v.style.cssText = 'display:block!important;visibility:visible!important;opacity:1!important;position:fixed!important;top:0!important;left:0!important;width:1280px!important;height:720px!important;z-index:2147483647!important;object-fit:contain!important;';
+                    try {
+                      if (goFullscreen && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
+                        await v.requestFullscreen().catch(() => {});
+                      }
+                    } catch (e) {}
+                    try {
+                      if (v.paused || v.ended) {
+                        await v.play();
+                      }
+                    } catch (e) {}
+                  }
+                }, introActive, !introActive).catch(() => {});
+              }
             }
 
             async function logPageDiagnostics() {
@@ -310,41 +299,42 @@ jobs:
               } catch (e) {}
             }
 
-            async function loadMatchPageInitial() {
-              console.log('Navigating to Facebook Live video...');
-              try {
-                await page.goto(TARGET_URL, {
-                  waitUntil: 'domcontentloaded',
-                  timeout: 45000
-                });
-                console.log('Loaded URL:', page.url());
-                await new Promise((r) => setTimeout(r, 4000));
-                await applyFullscreenLayout();
-                await logPageDiagnostics();
-              } catch (e) {
-                console.log('Navigation error:', e.message);
-              }
+            console.log('Navigating to Facebook Live video...');
+            try {
+              await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+              console.log('Loaded URL:', page.url());
+              await new Promise((r) => setTimeout(r, 4000));
+              await applyFullscreenLayout();
+              await logPageDiagnostics();
+            } catch (e) {
+              console.log('Navigation error:', e.message);
             }
 
-            await loadMatchPageInitial();
+            // Keep robo tab on top during first 6 minutes
+            await roboPage.bringToFront().catch(() => {});
 
             let lastProgressTime = -1;
             let stuckTicks = 0;
             let isRecovering = false;
-            let unmutedSent = false;
+            let switchedToMatch = false;
 
             async function monitorVideo() {
               if (isRecovering) return;
               isRecovering = true;
 
               try {
-                await applyFullscreenLayout();
-                if (!unmutedSent && (Date.now() - START_TS) >= INTRO_MS) {
-                  unmutedSent = true;
-                  console.log('[INTRO DONE]: Unmuting PulseAudio sink.');
-                  const { exec } = require('child_process');
+                const introActive = (Date.now() - START_TS) < INTRO_MS;
+                if (introActive) {
+                  await roboPage.bringToFront().catch(() => {});
+                } else if (!switchedToMatch) {
+                  switchedToMatch = true;
+                  console.log('[INTRO DONE]: Switching to FB Live match & unmuting.');
                   exec('pactl set-sink-mute virtual_speaker 0 || true');
+                  await roboPage.close().catch(() => {});
+                  await page.bringToFront().catch(() => {});
                 }
+
+                await applyFullscreenLayout();
 
                 const frames = page.frames();
                 let maxCurrentTime = -1;
@@ -395,7 +385,7 @@ jobs:
                   }
 
                   if (stuckTicks >= 4) {
-                    const introActive = (Date.now() - START_TS) < INTRO_MS;
+                    const mState = (Date.now() - START_TS) < INTRO_MS;
                     for (const frame of page.frames()) {
                       await frame.evaluate((mutedState) => {
                         document.querySelectorAll('video').forEach((v) => {
@@ -404,7 +394,7 @@ jobs:
                           v.playbackRate = 1.0;
                           v.play().catch(() => {});
                         });
-                      }, introActive).catch(() => {});
+                      }, mState).catch(() => {});
                     }
                   }
                 }
