@@ -51,15 +51,54 @@ jobs:
           pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
-          pactl set-sink-mute virtual_speaker 1 || true
+          pactl set-sink-mute virtual_speaker 0 || true
+
+          # Download Minecraft Parkour video locally so it plays reliably inside Chromium
+          VIDEO_URL="https://github.com/ff1324353-sys/Live/raw/refs/heads/main/Minecraft%20Parkour%20_%205%20Minutes%20No%20Copyright%20Gameplay%20_%201440p%2060FPS%20(1).mp4"
+          curl -fsSL "$VIDEO_URL" -o /tmp/parkour.mp4 || true
+          ls -lh /tmp/parkour.mp4 || echo "[WARN]: parkour.mp4 download failed"
 
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
           const { exec } = require('child_process');
+          const fs = require('fs');
+          const http = require('http');
 
           const TARGET_URL = 'https://web.facebook.com/61582753613414/videos/1748742239969111/?rdid=ZhmdCq6Hu48NfMjC#';
-          const INTRO_MS = 360 * 1000; // 6 minutes
+          const MATCH_ONLY_MS = 30 * 1000;        // First 30s: FB match only
+          const VIDEO_DURATION_MS = 300 * 1000;  // Next 5 min (300s): Parkour video fullscreen
           const START_TS = Date.now();
+
+          function startLocalVideoServer() {
+            const filePath = '/tmp/parkour.mp4';
+            if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) return null;
+            const server = http.createServer((req, res) => {
+              const stat = fs.statSync(filePath);
+              const total = stat.size;
+              const range = req.headers.range;
+              if (range) {
+                const parts = range.replace(/bytes=/, '').split('-');
+                const start = parseInt(parts[0], 10);
+                const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
+                const chunkSize = (end - start) + 1;
+                res.writeHead(206, {
+                  'Content-Range': `bytes ${start}-${end}/${total}`,
+                  'Accept-Ranges': 'bytes',
+                  'Content-Length': chunkSize,
+                  'Content-Type': 'video/mp4'
+                });
+                fs.createReadStream(filePath, { start, end }).pipe(res);
+              } else {
+                res.writeHead(200, {
+                  'Content-Length': total,
+                  'Content-Type': 'video/mp4'
+                });
+                fs.createReadStream(filePath).pipe(res);
+              }
+            });
+            server.listen(18923, '127.0.0.1');
+            return 'http://127.0.0.1:18923/parkour.mp4';
+          }
 
           function normalizeCookies(rawJson) {
             if (!rawJson || !rawJson.trim()) return [];
@@ -88,6 +127,8 @@ jobs:
           }
 
           (async () => {
+            const localVideoUrl = startLocalVideoServer();
+
             const browser = await puppeteer.launch({
               headless: false,
               args: [
@@ -108,92 +149,6 @@ jobs:
             const context = browser.defaultBrowserContext();
             await context.overridePermissions('https://www.facebook.com', ['notifications']).catch(() => {});
 
-            // Tab 1: Robo Intro Animation (covers 100% of screen for first 6 minutes)
-            const roboPage = await browser.newPage();
-            await roboPage.setViewport({ width: 1280, height: 720 });
-            await roboPage.setContent(`
-              <!doctype html>
-              <html>
-              <head>
-                <style>
-                  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#050814; }
-                  canvas { display:block; width:1280px; height:720px; }
-                </style>
-              </head>
-              <body>
-                <canvas id="c" width="1280" height="720"></canvas>
-                <script>
-                  const canvas = document.getElementById('c');
-                  const ctx = canvas.getContext('2d');
-                  const endAt = Date.now() + ${INTRO_MS};
-                  let t = 0;
-                  function loop() {
-                    t += 0.05;
-                    const rem = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
-                    const mm = String(Math.floor(rem / 60)).padStart(2, '0');
-                    const ss = String(rem % 60).padStart(2, '0');
-
-                    ctx.fillStyle = '#050814';
-                    ctx.fillRect(0, 0, 1280, 720);
-
-                    ctx.strokeStyle = 'rgba(0, 229, 255, 0.14)';
-                    ctx.lineWidth = 1;
-                    for (let x = 0; x <= 1280; x += 64) {
-                      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 720); ctx.stroke();
-                    }
-                    for (let y = 0; y <= 720; y += 64) {
-                      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1280, y); ctx.stroke();
-                    }
-
-                    const cx = 640, cy = 330;
-                    for (let r = 90; r <= 240; r += 50) {
-                      ctx.strokeStyle = 'rgba(0, 229, 255, 0.25)';
-                      ctx.beginPath(); ctx.arc(cx, cy, r + Math.sin(t) * 4, 0, Math.PI * 2); ctx.stroke();
-                    }
-
-                    const bob = Math.sin(t * 1.4) * 10;
-                    ctx.fillStyle = '#0d1b2a';
-                    ctx.strokeStyle = '#00e5ff';
-                    ctx.lineWidth = 4;
-                    ctx.fillRect(cx - 110, cy - 95 + bob, 220, 180);
-                    ctx.strokeRect(cx - 110, cy - 95 + bob, 220, 180);
-
-                    ctx.beginPath(); ctx.moveTo(cx, cy - 95 + bob); ctx.lineTo(cx, cy - 145 + bob); ctx.stroke();
-                    ctx.fillStyle = '#ff2a85';
-                    ctx.beginPath(); ctx.arc(cx, cy - 152 + bob, 11, 0, Math.PI * 2); ctx.fill();
-
-                    const scanX = cx - 65 + ((Math.sin(t) + 1) / 2) * 100;
-                    ctx.fillStyle = '#00e5ff';
-                    ctx.fillRect(cx - 75, cy - 28 + bob, 58, 22);
-                    ctx.fillRect(cx + 17, cy - 28 + bob, 58, 22);
-                    ctx.fillStyle = '#ffffff';
-                    ctx.fillRect(scanX, cy - 28 + bob, 28, 22);
-
-                    for (let i = -4; i <= 4; i++) {
-                      const h = 8 + Math.abs(Math.sin(t * 2.5 + i)) * 22;
-                      ctx.fillStyle = '#38bdf8';
-                      ctx.fillRect(cx + i * 16 - 4, cy + 45 + bob - h / 2, 8, h);
-                    }
-
-                    ctx.fillStyle = '#e2e8f0';
-                    ctx.font = 'bold 36px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.fillText('LIVE STARTING SOON', cx, 595);
-                    ctx.fillStyle = '#00e5ff';
-                    ctx.font = '600 26px sans-serif';
-                    ctx.fillText('ROBO STANDBY • ' + mm + ':' + ss + ' • AUDIO MUTED', cx, 645);
-
-                    requestAnimationFrame(loop);
-                  }
-                  loop();
-                </script>
-              </body>
-              </html>
-            `);
-            await roboPage.bringToFront().catch(() => {});
-            console.log('[ROBO INTRO]: Started 6-minute fullscreen robo animation tab.');
-
-            // Tab 2: Facebook Live Match (loaded in background, muted during first 6 min)
             const page = await browser.newPage();
             await page.setViewport({ width: 1280, height: 720 });
             await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
@@ -203,10 +158,12 @@ jobs:
             page.on('console', (msg) => console.log('[PAGE CONSOLE]:', msg.text()));
             page.on('pageerror', (err) => console.log('[PAGE ERROR]:', err.message));
 
+            let videoPage = null;
+
             browser.on('targetcreated', async (target) => {
               if (target.type() === 'page') {
                 const newPage = await target.page();
-                if (newPage && newPage !== page && newPage !== roboPage) {
+                if (newPage && newPage !== page && newPage !== videoPage) {
                   await newPage.close().catch(() => {});
                 }
               }
@@ -228,12 +185,10 @@ jobs:
               console.log('[AUTH ERROR]: Failed to parse/set FB_COOKIES ->', e.message);
             }
 
-            async function applyFullscreenLayout() {
-              const introActive = (Date.now() - START_TS) < INTRO_MS;
+            async function setMatchMute(muted) {
               for (const frame of page.frames()) {
-                await frame.evaluate(async (mutedState, goFullscreen) => {
+                await frame.evaluate((m) => {
                   window.open = function () { return null; };
-
                   const styleId = 'fb-fullscreen-only-style';
                   if (!document.getElementById(styleId)) {
                     const style = document.createElement('style');
@@ -262,29 +217,53 @@ jobs:
                     `;
                     (document.head || document.documentElement).appendChild(style);
                   }
-
-                  const videos = Array.from(document.querySelectorAll('video'));
-                  for (const v of videos) {
-                    v.muted = mutedState;
-                    v.volume = mutedState ? 0.0 : 1.0;
+                  for (const v of document.querySelectorAll('video')) {
+                    v.muted = m;
+                    v.volume = m ? 0.0 : 1.0;
                     v.controls = false;
                     v.preload = 'auto';
                     v.playbackRate = 1.0;
                     v.disablePictureInPicture = true;
                     v.style.cssText = 'display:block!important;visibility:visible!important;opacity:1!important;position:fixed!important;top:0!important;left:0!important;width:1280px!important;height:720px!important;z-index:2147483647!important;object-fit:contain!important;';
                     try {
-                      if (goFullscreen && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
-                        await v.requestFullscreen().catch(() => {});
+                      if (!m && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
+                        v.requestFullscreen().catch(() => {});
                       }
                     } catch (e) {}
                     try {
-                      if (v.paused || v.ended) {
-                        await v.play();
-                      }
+                      if (v.paused || v.ended) v.play().catch(() => {});
                     } catch (e) {}
                   }
-                }, introActive, !introActive).catch(() => {});
+                }, muted).catch(() => {});
               }
+            }
+
+            async function openVideoTab() {
+              const src = localVideoUrl || 'https://github.com/ff1324353-sys/Live/raw/refs/heads/main/Minecraft%20Parkour%20_%205%20Minutes%20No%20Copyright%20Gameplay%20_%201440p%2060FPS%20(1).mp4';
+              videoPage = await browser.newPage();
+              await videoPage.setViewport({ width: 1280, height: 720 });
+              await videoPage.setContent(`
+                <!doctype html>
+                <html>
+                <head>
+                  <style>
+                    html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
+                    video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
+                  </style>
+                </head>
+                <body>
+                  <video id="pv" src="${src}" autoplay loop playsinline></video>
+                  <script>
+                    const v = document.getElementById('pv');
+                    v.muted = false;
+                    v.volume = 1.0;
+                    v.play().catch(() => {});
+                  </script>
+                </body>
+                </html>
+              `);
+              await videoPage.bringToFront().catch(() => {});
+              console.log('[VIDEO STAGE]: Opened 5-minute fullscreen Parkour video.');
             }
 
             async function logPageDiagnostics() {
@@ -304,37 +283,50 @@ jobs:
               await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
               console.log('Loaded URL:', page.url());
               await new Promise((r) => setTimeout(r, 4000));
-              await applyFullscreenLayout();
+              await setMatchMute(false);
+              await page.bringToFront().catch(() => {});
               await logPageDiagnostics();
             } catch (e) {
               console.log('Navigation error:', e.message);
             }
 
-            // Keep robo tab on top during first 6 minutes
-            await roboPage.bringToFront().catch(() => {});
-
+            let videoStarted = false;
+            let videoEnded = false;
             let lastProgressTime = -1;
             let stuckTicks = 0;
             let isRecovering = false;
-            let switchedToMatch = false;
 
             async function monitorVideo() {
               if (isRecovering) return;
               isRecovering = true;
-
               try {
-                const introActive = (Date.now() - START_TS) < INTRO_MS;
-                if (introActive) {
-                  await roboPage.bringToFront().catch(() => {});
-                } else if (!switchedToMatch) {
-                  switchedToMatch = true;
-                  console.log('[INTRO DONE]: Switching to FB Live match & unmuting.');
-                  exec('pactl set-sink-mute virtual_speaker 0 || true');
-                  await roboPage.close().catch(() => {});
-                  await page.bringToFront().catch(() => {});
-                }
+                const elapsed = Date.now() - START_TS;
 
-                await applyFullscreenLayout();
+                if (elapsed < MATCH_ONLY_MS) {
+                  await setMatchMute(false);
+                  await page.bringToFront().catch(() => {});
+                } else if (elapsed < MATCH_ONLY_MS + VIDEO_DURATION_MS) {
+                  if (!videoStarted) {
+                    videoStarted = true;
+                    await setMatchMute(true);
+                    exec('pactl set-sink-mute virtual_speaker 1 || true');
+                    await openVideoTab();
+                  } else if (videoPage) {
+                    await videoPage.bringToFront().catch(() => {});
+                  }
+                } else if (!videoEnded) {
+                  videoEnded = true;
+                  console.log('[VIDEO DONE]: Closing Parkour video and unmuting FB match.');
+                  if (videoPage) {
+                    await videoPage.close().catch(() => {});
+                    videoPage = null;
+                  }
+                  exec('pactl set-sink-mute virtual_speaker 0 || true');
+                  await page.bringToFront().catch(() => {});
+                  await setMatchMute(false);
+                } else {
+                  await setMatchMute(false);
+                }
 
                 const frames = page.frames();
                 let maxCurrentTime = -1;
@@ -358,20 +350,14 @@ jobs:
 
                   if (info && info.videos > 0) {
                     totalVideos += info.videos;
-                    for (const ct of info.currentTimes || []) {
-                      if (ct > maxCurrentTime) maxCurrentTime = ct;
-                    }
-                    for (const rs of info.readyStates || []) {
-                      if (rs > maxReadyState) maxReadyState = rs;
-                    }
+                    for (const ct of info.currentTimes || []) if (ct > maxCurrentTime) maxCurrentTime = ct;
+                    for (const rs of info.readyStates || []) if (rs > maxReadyState) maxReadyState = rs;
                   }
                 }
 
                 if (totalVideos === 0) {
                   stuckTicks += 1;
-                  if (stuckTicks % 3 === 0) {
-                    await logPageDiagnostics();
-                  }
+                  if (stuckTicks % 3 === 0) await logPageDiagnostics();
                   return;
                 }
 
@@ -385,16 +371,16 @@ jobs:
                   }
 
                   if (stuckTicks >= 4) {
-                    const mState = (Date.now() - START_TS) < INTRO_MS;
+                    const shouldMute = elapsed >= MATCH_ONLY_MS && elapsed < MATCH_ONLY_MS + VIDEO_DURATION_MS;
                     for (const frame of page.frames()) {
-                      await frame.evaluate((mutedState) => {
+                      await frame.evaluate((m) => {
                         document.querySelectorAll('video').forEach((v) => {
-                          v.muted = mutedState;
-                          v.volume = mutedState ? 0.0 : 1.0;
+                          v.muted = m;
+                          v.volume = m ? 0.0 : 1.0;
                           v.playbackRate = 1.0;
                           v.play().catch(() => {});
                         });
-                      }, mState).catch(() => {});
+                      }, shouldMute).catch(() => {});
                     }
                   }
                 }
