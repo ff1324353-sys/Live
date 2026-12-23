@@ -51,12 +51,12 @@ jobs:
           pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
-          pactl set-sink-mute virtual_speaker 0 || true
+          pactl set-sink-mute virtual_speaker 1 || true
 
-          # Download Minecraft Parkour video locally so it plays reliably inside Chromium
-          VIDEO_URL="https://github.com/ff1324353-sys/Live/raw/refs/heads/main/Minecraft%20Parkour%20_%205%20Minutes%20No%20Copyright%20Gameplay%20_%201440p%2060FPS%20(1).mp4"
-          curl -fsSL "$VIDEO_URL" -o /tmp/parkour.mp4 || true
-          ls -lh /tmp/parkour.mp4 || echo "[WARN]: parkour.mp4 download failed"
+          # Download intro/standby video locally (first 5 minutes)
+          VIDEO_URL="https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4"
+          curl -fsSL "$VIDEO_URL" -o /tmp/intro_video.mp4 || true
+          ls -lh /tmp/intro_video.mp4 || echo "[WARN]: intro_video.mp4 download failed"
 
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
@@ -65,12 +65,11 @@ jobs:
           const http = require('http');
 
           const TARGET_URL = 'https://web.facebook.com/61582753613414/videos/1748742239969111/?rdid=ZhmdCq6Hu48NfMjC#';
-          const MATCH_ONLY_MS = 30 * 1000;        // First 30s: FB match only
-          const VIDEO_DURATION_MS = 300 * 1000;  // Next 5 min (300s): Parkour video fullscreen
+          const VIDEO_DURATION_MS = 300 * 1000; // First 5 minutes (300s)
           const START_TS = Date.now();
 
           function startLocalVideoServer() {
-            const filePath = '/tmp/parkour.mp4';
+            const filePath = '/tmp/intro_video.mp4';
             if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) return null;
             const server = http.createServer((req, res) => {
               const stat = fs.statSync(filePath);
@@ -97,7 +96,7 @@ jobs:
               }
             });
             server.listen(18923, '127.0.0.1');
-            return 'http://127.0.0.1:18923/parkour.mp4';
+            return 'http://127.0.0.1:18923/intro_video.mp4';
           }
 
           function normalizeCookies(rawJson) {
@@ -149,6 +148,36 @@ jobs:
             const context = browser.defaultBrowserContext();
             await context.overridePermissions('https://www.facebook.com', ['notifications']).catch(() => {});
 
+            let videoPage = null;
+
+            // Open 5-minute fullscreen video tab first
+            const src = localVideoUrl || 'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
+            videoPage = await browser.newPage();
+            await videoPage.setViewport({ width: 1280, height: 720 });
+            await videoPage.setContent(`
+              <!doctype html>
+              <html>
+              <head>
+                <style>
+                  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
+                  video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
+                </style>
+              </head>
+              <body>
+                <video id="iv" src="${src}" autoplay loop playsinline></video>
+                <script>
+                  const v = document.getElementById('iv');
+                  v.muted = false;
+                  v.volume = 1.0;
+                  v.play().catch(() => {});
+                </script>
+              </body>
+              </html>
+            `);
+            await videoPage.bringToFront().catch(() => {});
+            console.log('[VIDEO STAGE]: Opened 5-minute fullscreen intro video.');
+
+            // FB Live match page in background (muted during first 5 min)
             const page = await browser.newPage();
             await page.setViewport({ width: 1280, height: 720 });
             await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
@@ -157,8 +186,6 @@ jobs:
 
             page.on('console', (msg) => console.log('[PAGE CONSOLE]:', msg.text()));
             page.on('pageerror', (err) => console.log('[PAGE ERROR]:', err.message));
-
-            let videoPage = null;
 
             browser.on('targetcreated', async (target) => {
               if (target.type() === 'page') {
@@ -238,34 +265,6 @@ jobs:
               }
             }
 
-            async function openVideoTab() {
-              const src = localVideoUrl || 'https://github.com/ff1324353-sys/Live/raw/refs/heads/main/Minecraft%20Parkour%20_%205%20Minutes%20No%20Copyright%20Gameplay%20_%201440p%2060FPS%20(1).mp4';
-              videoPage = await browser.newPage();
-              await videoPage.setViewport({ width: 1280, height: 720 });
-              await videoPage.setContent(`
-                <!doctype html>
-                <html>
-                <head>
-                  <style>
-                    html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
-                    video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
-                  </style>
-                </head>
-                <body>
-                  <video id="pv" src="${src}" autoplay loop playsinline></video>
-                  <script>
-                    const v = document.getElementById('pv');
-                    v.muted = false;
-                    v.volume = 1.0;
-                    v.play().catch(() => {});
-                  </script>
-                </body>
-                </html>
-              `);
-              await videoPage.bringToFront().catch(() => {});
-              console.log('[VIDEO STAGE]: Opened 5-minute fullscreen Parkour video.');
-            }
-
             async function logPageDiagnostics() {
               try {
                 const title = await page.title().catch(() => '');
@@ -283,14 +282,16 @@ jobs:
               await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
               console.log('Loaded URL:', page.url());
               await new Promise((r) => setTimeout(r, 4000));
-              await setMatchMute(false);
-              await page.bringToFront().catch(() => {});
+              await setMatchMute(true);
               await logPageDiagnostics();
             } catch (e) {
               console.log('Navigation error:', e.message);
             }
 
-            let videoStarted = false;
+            if (videoPage) {
+              await videoPage.bringToFront().catch(() => {});
+            }
+
             let videoEnded = false;
             let lastProgressTime = -1;
             let stuckTicks = 0;
@@ -302,21 +303,14 @@ jobs:
               try {
                 const elapsed = Date.now() - START_TS;
 
-                if (elapsed < MATCH_ONLY_MS) {
-                  await setMatchMute(false);
-                  await page.bringToFront().catch(() => {});
-                } else if (elapsed < MATCH_ONLY_MS + VIDEO_DURATION_MS) {
-                  if (!videoStarted) {
-                    videoStarted = true;
-                    await setMatchMute(true);
-                    exec('pactl set-sink-mute virtual_speaker 1 || true');
-                    await openVideoTab();
-                  } else if (videoPage) {
+                if (elapsed < VIDEO_DURATION_MS) {
+                  await setMatchMute(true);
+                  if (videoPage) {
                     await videoPage.bringToFront().catch(() => {});
                   }
                 } else if (!videoEnded) {
                   videoEnded = true;
-                  console.log('[VIDEO DONE]: Closing Parkour video and unmuting FB match.');
+                  console.log('[VIDEO DONE]: Closing 5-minute video and unmuting FB match.');
                   if (videoPage) {
                     await videoPage.close().catch(() => {});
                     videoPage = null;
@@ -371,7 +365,7 @@ jobs:
                   }
 
                   if (stuckTicks >= 4) {
-                    const shouldMute = elapsed >= MATCH_ONLY_MS && elapsed < MATCH_ONLY_MS + VIDEO_DURATION_MS;
+                    const shouldMute = elapsed < VIDEO_DURATION_MS;
                     for (const frame of page.frames()) {
                       await frame.evaluate((m) => {
                         document.querySelectorAll('video').forEach((v) => {
