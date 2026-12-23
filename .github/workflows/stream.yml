@@ -51,12 +51,14 @@ jobs:
           pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
-          pactl set-sink-mute virtual_speaker 0 || true
+          pactl set-sink-mute virtual_speaker 1 || true
 
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
 
           const TARGET_URL = 'https://web.facebook.com/61582753613414/videos/1748742239969111/?rdid=ZhmdCq6Hu48NfMjC#';
+          const INTRO_MS = 360 * 1000; // 6 minutes
+          const START_TS = Date.now();
 
           function normalizeCookies(rawJson) {
             if (!rawJson || !rawJson.trim()) return [];
@@ -144,8 +146,11 @@ jobs:
             }
 
             async function applyFullscreenLayout() {
+              const elapsed = Date.now() - START_TS;
+              const isIntroActive = elapsed < INTRO_MS;
+
               for (const frame of page.frames()) {
-                await frame.evaluate(async () => {
+                await frame.evaluate(async (introActive) => {
                   window.open = function () { return null; };
 
                   const styleId = 'fb-fullscreen-only-style';
@@ -169,7 +174,7 @@ jobs:
                         height: 720px !important;
                         max-width: 1280px !important;
                         max-height: 1280px !important;
-                        z-index: 2147483647 !important;
+                        z-index: 2147483645 !important;
                         background: #000 !important;
                         object-fit: contain !important;
                       }
@@ -179,8 +184,8 @@ jobs:
 
                   const videos = Array.from(document.querySelectorAll('video'));
                   for (const v of videos) {
-                    v.muted = false;
-                    v.volume = 1.0;
+                    v.muted = introActive ? true : false;
+                    v.volume = introActive ? 0.0 : 1.0;
                     v.controls = false;
                     v.preload = 'auto';
                     v.playbackRate = 1.0;
@@ -193,7 +198,7 @@ jobs:
                     v.style.left = '0';
                     v.style.width = '1280px';
                     v.style.height = '720px';
-                    v.style.zIndex = '2147483647';
+                    v.style.zIndex = '2147483645';
                     v.style.objectFit = 'contain';
                     try {
                       if (!document.fullscreenElement && typeof v.requestFullscreen === 'function') {
@@ -206,8 +211,91 @@ jobs:
                       }
                     } catch (e) {}
                   }
-                }).catch(() => {});
+                }, isIntroActive).catch(() => {});
               }
+
+              await page.evaluate((introActive, remainingMs) => {
+                const id = 'robo-intro-overlay';
+                let canvas = document.getElementById(id);
+                window.__roboRemainingMs = Math.max(0, remainingMs);
+
+                if (!introActive) {
+                  if (canvas) canvas.remove();
+                  if (window.__roboTimer) {
+                    clearInterval(window.__roboTimer);
+                    window.__roboTimer = null;
+                  }
+                  return;
+                }
+
+                if (!canvas) {
+                  canvas = document.createElement('canvas');
+                  canvas.id = id;
+                  canvas.width = 1280;
+                  canvas.height = 720;
+                  canvas.style.cssText = 'position:fixed;inset:0;width:1280px;height:720px;z-index:2147483647;background:#050814;pointer-events:none;';
+                  (document.documentElement || document.body).appendChild(canvas);
+
+                  const ctx = canvas.getContext('2d');
+                  let t = 0;
+                  window.__roboTimer = setInterval(() => {
+                    t += 0.08;
+                    const remSec = Math.ceil((window.__roboRemainingMs || 0) / 1000);
+                    const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
+                    const ss = String(remSec % 60).padStart(2, '0');
+
+                    ctx.fillStyle = '#050814';
+                    ctx.fillRect(0, 0, 1280, 720);
+
+                    ctx.strokeStyle = 'rgba(0, 229, 255, 0.14)';
+                    ctx.lineWidth = 1;
+                    for (let x = 0; x <= 1280; x += 64) {
+                      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 720); ctx.stroke();
+                    }
+                    for (let y = 0; y <= 720; y += 64) {
+                      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1280, y); ctx.stroke();
+                    }
+
+                    const cx = 640, cy = 330;
+                    for (let r = 90; r <= 240; r += 50) {
+                      ctx.strokeStyle = 'rgba(0, 229, 255, 0.25)';
+                      ctx.beginPath(); ctx.arc(cx, cy, r + Math.sin(t) * 4, 0, Math.PI * 2); ctx.stroke();
+                    }
+
+                    const bob = Math.sin(t * 1.4) * 10;
+                    ctx.fillStyle = '#0d1b2a';
+                    ctx.strokeStyle = '#00e5ff';
+                    ctx.lineWidth = 4;
+                    ctx.fillRect(cx - 110, cy - 95 + bob, 220, 180);
+                    ctx.strokeRect(cx - 110, cy - 95 + bob, 220, 180);
+
+                    ctx.beginPath(); ctx.moveTo(cx, cy - 95 + bob); ctx.lineTo(cx, cy - 145 + bob); ctx.stroke();
+                    ctx.fillStyle = '#ff2a85';
+                    ctx.beginPath(); ctx.arc(cx, cy - 152 + bob, 11, 0, Math.PI * 2); ctx.fill();
+
+                    const scanX = cx - 65 + ((Math.sin(t) + 1) / 2) * 100;
+                    ctx.fillStyle = '#00e5ff';
+                    ctx.fillRect(cx - 75, cy - 28 + bob, 58, 22);
+                    ctx.fillRect(cx + 17, cy - 28 + bob, 58, 22);
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(scanX, cy - 28 + bob, 28, 22);
+
+                    for (let i = -4; i <= 4; i++) {
+                      const h = 8 + Math.abs(Math.sin(t * 2.5 + i)) * 22;
+                      ctx.fillStyle = '#38bdf8';
+                      ctx.fillRect(cx + i * 16 - 4, cy + 45 + bob - h / 2, 8, h);
+                    }
+
+                    ctx.fillStyle = '#e2e8f0';
+                    ctx.font = 'bold 34px sans-serif';
+                    ctx.textAlign = 'center';
+                    ctx.fillText('LIVE STARTING SOON', cx, 595);
+                    ctx.fillStyle = '#00e5ff';
+                    ctx.font = '600 24px sans-serif';
+                    ctx.fillText(`ROBO STANDBY • ${mm}:${ss} • AUDIO MUTED`, cx, 642);
+                  }, 50);
+                }
+              }, isIntroActive, INTRO_MS - elapsed).catch(() => {});
             }
 
             async function logPageDiagnostics() {
@@ -243,6 +331,7 @@ jobs:
             let lastProgressTime = -1;
             let stuckTicks = 0;
             let isRecovering = false;
+            let unmutedSent = false;
 
             async function monitorVideo() {
               if (isRecovering) return;
@@ -250,6 +339,12 @@ jobs:
 
               try {
                 await applyFullscreenLayout();
+                if (!unmutedSent && (Date.now() - START_TS) >= INTRO_MS) {
+                  unmutedSent = true;
+                  console.log('[INTRO DONE]: Unmuting PulseAudio sink.');
+                  const { exec } = require('child_process');
+                  exec('pactl set-sink-mute virtual_speaker 0 || true');
+                }
 
                 const frames = page.frames();
                 let maxCurrentTime = -1;
@@ -300,15 +395,16 @@ jobs:
                   }
 
                   if (stuckTicks >= 4) {
+                    const introActive = (Date.now() - START_TS) < INTRO_MS;
                     for (const frame of page.frames()) {
-                      await frame.evaluate(() => {
+                      await frame.evaluate((mutedState) => {
                         document.querySelectorAll('video').forEach((v) => {
-                          v.muted = false;
-                          v.volume = 1.0;
+                          v.muted = mutedState;
+                          v.volume = mutedState ? 0.0 : 1.0;
                           v.playbackRate = 1.0;
                           v.play().catch(() => {});
                         });
-                      }).catch(() => {});
+                      }, introActive).catch(() => {});
                     }
                   }
                 }
