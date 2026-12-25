@@ -53,7 +53,6 @@ jobs:
           pactl set-default-source virtual_speaker.monitor || true
           pactl set-sink-mute virtual_speaker 1 || true
 
-          # Download intro/standby video locally (first 5 minutes)
           VIDEO_URL="https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4"
           curl -fsSL "$VIDEO_URL" -o /tmp/intro_video.mp4 || true
           ls -lh /tmp/intro_video.mp4 || echo "[WARN]: intro_video.mp4 download failed"
@@ -103,26 +102,29 @@ jobs:
             if (!rawJson || !rawJson.trim()) return [];
             const parsed = JSON.parse(rawJson);
             if (!Array.isArray(parsed)) return [];
-            return parsed.map((c) => {
-              const cookie = {
-                name: c.name,
-                value: c.value,
-                domain: c.domain || '.facebook.com',
-                path: c.path || '/',
-                httpOnly: Boolean(c.httpOnly),
-                secure: Boolean(c.secure)
-              };
-              if (c.expirationDate) {
-                cookie.expires = Math.floor(Number(c.expirationDate));
-              }
-              if (c.sameSite) {
-                const s = String(c.sameSite).toLowerCase();
-                if (s === 'no_restriction' || s === 'none') cookie.sameSite = 'None';
-                else if (s === 'lax') cookie.sameSite = 'Lax';
-                else if (s === 'strict') cookie.sameSite = 'Strict';
-              }
-              return cookie;
-            });
+            const SKIP = new Set(['wd', 'dpr', 'presence']);
+            return parsed
+              .filter((c) => c && c.name && !SKIP.has(c.name))
+              .map((c) => {
+                const cookie = {
+                  name: c.name,
+                  value: c.value,
+                  domain: c.domain || '.facebook.com',
+                  path: c.path || '/',
+                  httpOnly: Boolean(c.httpOnly),
+                  secure: Boolean(c.secure)
+                };
+                if (c.expirationDate) {
+                  cookie.expires = Math.floor(Number(c.expirationDate));
+                }
+                if (c.sameSite) {
+                  const s = String(c.sameSite).toLowerCase();
+                  if (s === 'no_restriction' || s === 'none') cookie.sameSite = 'None';
+                  else if (s === 'lax') cookie.sameSite = 'Lax';
+                  else if (s === 'strict') cookie.sameSite = 'Strict';
+                }
+                return cookie;
+              });
           }
 
           (async () => {
@@ -150,7 +152,6 @@ jobs:
 
             let videoPage = null;
 
-            // Open 5-minute fullscreen video tab first
             const src = localVideoUrl || 'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
             videoPage = await browser.newPage();
             await videoPage.setViewport({ width: 1280, height: 720 });
@@ -177,7 +178,6 @@ jobs:
             await videoPage.bringToFront().catch(() => {});
             console.log('[VIDEO STAGE]: Opened 5-minute fullscreen intro video.');
 
-            // FB Live match page in background (muted during first 5 min)
             const page = await browser.newPage();
             await page.setViewport({ width: 1280, height: 720 });
             await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
@@ -212,12 +212,14 @@ jobs:
               console.log('[AUTH ERROR]: Failed to parse/set FB_COOKIES ->', e.message);
             }
 
-            async function setMatchMute(muted) {
+            let styleInjected = false;
+
+            async function syncMatchPlayer(muted, allowFullscreen) {
               for (const frame of page.frames()) {
-                await frame.evaluate((m) => {
+                await frame.evaluate(async (m, fsOk, injectStyle) => {
                   window.open = function () { return null; };
                   const styleId = 'fb-fullscreen-only-style';
-                  if (!document.getElementById(styleId)) {
+                  if (injectStyle && !document.getElementById(styleId)) {
                     const style = document.createElement('style');
                     style.id = styleId;
                     style.textContent = `
@@ -245,24 +247,21 @@ jobs:
                     (document.head || document.documentElement).appendChild(style);
                   }
                   for (const v of document.querySelectorAll('video')) {
-                    v.muted = m;
-                    v.volume = m ? 0.0 : 1.0;
+                    if (v.muted !== m) v.muted = m;
+                    const targetVol = m ? 0.0 : 1.0;
+                    if (Math.abs(v.volume - targetVol) > 0.05) v.volume = targetVol;
                     v.controls = false;
-                    v.preload = 'auto';
-                    v.playbackRate = 1.0;
                     v.disablePictureInPicture = true;
-                    v.style.cssText = 'display:block!important;visibility:visible!important;opacity:1!important;position:fixed!important;top:0!important;left:0!important;width:1280px!important;height:720px!important;z-index:2147483647!important;object-fit:contain!important;';
-                    try {
-                      if (!m && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
-                        v.requestFullscreen().catch(() => {});
-                      }
-                    } catch (e) {}
-                    try {
-                      if (v.paused || v.ended) v.play().catch(() => {});
-                    } catch (e) {}
+                    if (fsOk && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
+                      await v.requestFullscreen().catch(() => {});
+                    }
+                    if (v.paused || v.ended) {
+                      await v.play().catch(() => {});
+                    }
                   }
-                }, muted).catch(() => {});
+                }, muted, allowFullscreen, !styleInjected).catch(() => {});
               }
+              styleInjected = true;
             }
 
             async function logPageDiagnostics() {
@@ -282,7 +281,7 @@ jobs:
               await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
               console.log('Loaded URL:', page.url());
               await new Promise((r) => setTimeout(r, 4000));
-              await setMatchMute(true);
+              await syncMatchPlayer(true, false);
               await logPageDiagnostics();
             } catch (e) {
               console.log('Navigation error:', e.message);
@@ -304,10 +303,7 @@ jobs:
                 const elapsed = Date.now() - START_TS;
 
                 if (elapsed < VIDEO_DURATION_MS) {
-                  await setMatchMute(true);
-                  if (videoPage) {
-                    await videoPage.bringToFront().catch(() => {});
-                  }
+                  await syncMatchPlayer(true, false);
                 } else if (!videoEnded) {
                   videoEnded = true;
                   console.log('[VIDEO DONE]: Closing 5-minute video and unmuting FB match.');
@@ -317,9 +313,9 @@ jobs:
                   }
                   exec('pactl set-sink-mute virtual_speaker 0 || true');
                   await page.bringToFront().catch(() => {});
-                  await setMatchMute(false);
+                  await syncMatchPlayer(false, true);
                 } else {
-                  await setMatchMute(false);
+                  await syncMatchPlayer(false, false);
                 }
 
                 const frames = page.frames();
@@ -364,17 +360,14 @@ jobs:
                     lastProgressTime = maxCurrentTime;
                   }
 
-                  if (stuckTicks >= 4) {
-                    const shouldMute = elapsed < VIDEO_DURATION_MS;
+                  if (stuckTicks >= 5 && elapsed >= VIDEO_DURATION_MS) {
+                    stuckTicks = 0;
                     for (const frame of page.frames()) {
-                      await frame.evaluate((m) => {
+                      await frame.evaluate(() => {
                         document.querySelectorAll('video').forEach((v) => {
-                          v.muted = m;
-                          v.volume = m ? 0.0 : 1.0;
-                          v.playbackRate = 1.0;
                           v.play().catch(() => {});
                         });
-                      }, shouldMute).catch(() => {});
+                      }).catch(() => {});
                     }
                   }
                 }
@@ -385,7 +378,7 @@ jobs:
 
             await new Promise((r) => setTimeout(r, 6000));
             await monitorVideo();
-            setInterval(monitorVideo, 5000);
+            setInterval(monitorVideo, 8000);
 
             await new Promise(() => {});
           })();
@@ -405,19 +398,19 @@ jobs:
           while true; do
             ffmpeg -y \
               -fflags +nobuffer \
-              -thread_queue_size 64 \
-              -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 20 -video_size 1280x720 -i :99.0 \
+              -thread_queue_size 128 \
+              -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 15 -video_size 1280x720 -i :99.0 \
               -fflags +nobuffer \
-              -thread_queue_size 64 \
+              -thread_queue_size 128 \
               -f pulse -i virtual_speaker.monitor \
               -filter_complex "\
-              [0:v]fps=20,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
+              [0:v]fps=15,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
               [1:a]aresample=44100:async=1000:min_comp=0.01:first_pts=0,asetpts=PTS-STARTPTS[a]" \
               -map "[v]" -map "[a]" \
-              -r 20 \
+              -r 15 \
               -fps_mode cfr \
               -threads 0 \
-              -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -r 20 -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 2500k \
+              -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g 30 -keyint_min 30 -sc_threshold 0 -b:v 1300k -minrate 1000k -maxrate 1500k -bufsize 3000k \
               -max_muxing_queue_size 2048 \
               -c:a aac -b:a 128k -ar 44100 -ac 2 \
               -user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" \
