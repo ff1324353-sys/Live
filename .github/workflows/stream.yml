@@ -63,7 +63,7 @@ jobs:
           const fs = require('fs');
           const http = require('http');
 
-          const TARGET_URL = 'https://www.facebook.com/61582753613414/videos/1895866091453149/?rdid=IXwEzOxkhCJwLz1n#';
+          const TARGET_URL = 'https://www.facebook.com/61594738344774/videos/1657119882361924/?rdid=wFSoxuZJpCoyFrrJ#';
           const VIDEO_DURATION_MS = 300 * 1000; // First 5 minutes (300s)
           const START_TS = Date.now();
 
@@ -250,6 +250,7 @@ jobs:
                     if (v.muted !== m) v.muted = m;
                     const targetVol = m ? 0.0 : 1.0;
                     if (Math.abs(v.volume - targetVol) > 0.05) v.volume = targetVol;
+                    if (v.playbackRate !== 1.0) v.playbackRate = 1.0;
                     v.controls = false;
                     v.disablePictureInPicture = true;
                     if (fsOk && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
@@ -264,6 +265,20 @@ jobs:
               styleInjected = true;
             }
 
+            async function softRecoverMatch() {
+              for (const frame of page.frames()) {
+                await frame.evaluate(async () => {
+                  for (const v of document.querySelectorAll('video')) {
+                    v.muted = false;
+                    v.volume = 1.0;
+                    v.playbackRate = 1.0;
+                    try { v.pause(); } catch (e) {}
+                    await v.play().catch(() => {});
+                  }
+                }).catch(() => {});
+              }
+            }
+
             async function logPageDiagnostics() {
               try {
                 const title = await page.title().catch(() => '');
@@ -273,6 +288,9 @@ jobs:
                   return txt.slice(0, 180);
                 }).catch(() => '');
                 console.log('[PAGE INFO]:', JSON.stringify({ url, title, snippet }));
+                if (/login|checkpoint/i.test(url)) {
+                  console.log('[SESSION EXPIRED]: Redirected to login/checkpoint.');
+                }
               } catch (e) {}
             }
 
@@ -294,6 +312,7 @@ jobs:
             let videoEnded = false;
             let lastProgressTime = -1;
             let stuckTicks = 0;
+            let lowBufferTicks = 0;
             let isRecovering = false;
 
             async function monitorVideo() {
@@ -351,24 +370,31 @@ jobs:
                   return;
                 }
 
+                if (elapsed >= VIDEO_DURATION_MS) {
+                  if (maxReadyState <= 2) {
+                    lowBufferTicks += 1;
+                    console.log('[BUFFER-WARN]: low readyState =', maxReadyState, 'ticks =', lowBufferTicks);
+                    if (lowBufferTicks >= 3) {
+                      lowBufferTicks = 0;
+                      console.log('[SOFT-RECOVER]: Re-syncing FB video without reload.');
+                      await softRecoverMatch();
+                    }
+                  } else {
+                    lowBufferTicks = 0;
+                  }
+                }
+
                 if (maxCurrentTime >= 0) {
                   if (Math.abs(maxCurrentTime - lastProgressTime) < 0.15) {
                     stuckTicks += 1;
                     console.log('[WATCHDOG]: Stream stalled, stuckTicks =', stuckTicks, 'readyState =', maxReadyState);
+                    if (stuckTicks >= 4 && elapsed >= VIDEO_DURATION_MS) {
+                      stuckTicks = 0;
+                      await softRecoverMatch();
+                    }
                   } else {
                     stuckTicks = 0;
                     lastProgressTime = maxCurrentTime;
-                  }
-
-                  if (stuckTicks >= 5 && elapsed >= VIDEO_DURATION_MS) {
-                    stuckTicks = 0;
-                    for (const frame of page.frames()) {
-                      await frame.evaluate(() => {
-                        document.querySelectorAll('video').forEach((v) => {
-                          v.play().catch(() => {});
-                        });
-                      }).catch(() => {});
-                    }
                   }
                 }
               } finally {
@@ -399,18 +425,18 @@ jobs:
             ffmpeg -y \
               -fflags +nobuffer \
               -thread_queue_size 128 \
-              -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 15 -video_size 1280x720 -i :99.0 \
+              -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 20 -video_size 1280x720 -i :99.0 \
               -fflags +nobuffer \
               -thread_queue_size 128 \
               -f pulse -i virtual_speaker.monitor \
               -filter_complex "\
-              [0:v]fps=15,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
+              [0:v]fps=20,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
               [1:a]aresample=44100:async=1000:min_comp=0.01:first_pts=0,asetpts=PTS-STARTPTS[a]" \
               -map "[v]" -map "[a]" \
-              -r 15 \
+              -r 20 \
               -fps_mode cfr \
               -threads 0 \
-              -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g 30 -keyint_min 30 -sc_threshold 0 -b:v 1300k -minrate 1000k -maxrate 1500k -bufsize 3000k \
+              -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 2500k \
               -max_muxing_queue_size 2048 \
               -c:a aac -b:a 128k -ar 44100 -ac 2 \
               -user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" \
