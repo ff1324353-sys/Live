@@ -52,6 +52,7 @@ jobs:
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
           pactl set-sink-mute virtual_speaker 1 || true
+          pactl set-sink-volume virtual_speaker 100% || true
 
           VIDEO_URL="https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4"
           curl -fsSL "$VIDEO_URL" -o /tmp/intro_video.mp4 || true
@@ -272,16 +273,9 @@ jobs:
                     v.muted = false;
                     v.volume = 1.0;
                     v.playbackRate = 1.0;
-                    try {
-                      if (v.buffered && v.buffered.length > 0) {
-                        const liveEnd = v.buffered.end(v.buffered.length - 1);
-                        if (liveEnd - v.currentTime > 3.0) {
-                          v.currentTime = Math.max(0, liveEnd - 0.5);
-                        }
-                      }
-                    } catch (e) {}
-                    try { v.pause(); } catch (e) {}
-                    await v.play().catch(() => {});
+                    if (v.paused || v.readyState < 3) {
+                      await v.play().catch(() => {});
+                    }
                   }
                 }).catch(() => {});
               }
@@ -338,9 +332,8 @@ jobs:
                     await videoPage.close().catch(() => {});
                     videoPage = null;
                   }
-                  exec('pactl set-sink-mute virtual_speaker 0 || true');
+                  exec('pactl set-sink-mute virtual_speaker 0 && pactl set-sink-volume virtual_speaker 100% || true');
                   await page.bringToFront().catch(() => {});
-                  await softRecoverMatch();
                   await syncMatchPlayer(false, true);
                 } else {
                   await syncMatchPlayer(false, false);
@@ -383,9 +376,9 @@ jobs:
                   if (maxReadyState <= 2) {
                     lowBufferTicks += 1;
                     console.log('[BUFFER-WARN]: low readyState =', maxReadyState, 'ticks =', lowBufferTicks);
-                    if (lowBufferTicks >= 2) {
+                    if (lowBufferTicks >= 3) {
                       lowBufferTicks = 0;
-                      console.log('[SOFT-RECOVER]: Jumping to live edge & re-syncing.');
+                      console.log('[SOFT-RECOVER]: Re-syncing FB video.');
                       await softRecoverMatch();
                     }
                   } else {
@@ -397,7 +390,7 @@ jobs:
                   if (Math.abs(maxCurrentTime - lastProgressTime) < 0.15) {
                     stuckTicks += 1;
                     console.log('[WATCHDOG]: Stream stalled, stuckTicks =', stuckTicks, 'readyState =', maxReadyState);
-                    if (stuckTicks >= 3 && elapsed >= VIDEO_DURATION_MS) {
+                    if (stuckTicks >= 4 && elapsed >= VIDEO_DURATION_MS) {
                       stuckTicks = 0;
                       await softRecoverMatch();
                     }
@@ -413,7 +406,7 @@ jobs:
 
             await new Promise((r) => setTimeout(r, 6000));
             await monitorVideo();
-            setInterval(monitorVideo, 6000);
+            setInterval(monitorVideo, 8000);
 
             await new Promise(() => {});
           })();
@@ -427,6 +420,7 @@ jobs:
 
           CLEAN_KEY=$(printf '%s' "${FB_KEY}" | tr -d '[:space:]')
           export RTMP_URL="rtmps://live-api-s.facebook.com:443/rtmp/${CLEAN_KEY}"
+          export PULSE_LATENCY_MSEC=60
 
           cat << 'FFEOF' > run_stream.sh
           #!/usr/bin/env bash
@@ -435,12 +429,11 @@ jobs:
               -fflags +nobuffer \
               -thread_queue_size 128 \
               -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 20 -video_size 1280x720 -i :99.0 \
-              -fflags +nobuffer \
-              -thread_queue_size 128 \
-              -use_wallclock_as_timestamps 1 -f pulse -i virtual_speaker.monitor \
+              -thread_queue_size 256 \
+              -f pulse -i virtual_speaker.monitor \
               -filter_complex "\
               [0:v]fps=20,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
-              [1:a]aresample=44100:async=1:first_pts=0,asetpts=PTS-STARTPTS[a]" \
+              [1:a]aresample=44100:async=1:min_comp=0.01:first_pts=0,asetpts=PTS-STARTPTS[a]" \
               -map "[v]" -map "[a]" \
               -r 20 \
               -fps_mode cfr \
