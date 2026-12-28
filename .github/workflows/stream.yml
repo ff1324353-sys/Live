@@ -51,7 +51,7 @@ jobs:
           pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
-          pactl set-sink-mute virtual_speaker 1 || true
+          pactl set-sink-mute virtual_speaker 0 || true
           pactl set-sink-volume virtual_speaker 100% || true
 
           VIDEO_URL="https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4"
@@ -64,8 +64,9 @@ jobs:
           const fs = require('fs');
           const http = require('http');
 
-          const TARGET_URL = 'https://www.facebook.com/61582753613414/videos/2412213279520058/?rdid=Y3hHx5pywKMMjx7b#';
-          const VIDEO_DURATION_MS = 300 * 1000; // First 5 minutes (300s)
+          const TARGET_URL = 'https://web.facebook.com/61594547223853/videos/1158005056859460';
+          const MATCH_FIRST_MS = 60 * 1000;      // First 1 minute: FB Live
+          const INTRO_TOTAL_MS = 600 * 1000;     // Next 10 minutes (2 x 5 min): Intro video
           const START_TS = Date.now();
 
           function startLocalVideoServer() {
@@ -152,32 +153,6 @@ jobs:
             await context.overridePermissions('https://www.facebook.com', ['notifications']).catch(() => {});
 
             let videoPage = null;
-
-            const src = localVideoUrl || 'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
-            videoPage = await browser.newPage();
-            await videoPage.setViewport({ width: 1280, height: 720 });
-            await videoPage.setContent(`
-              <!doctype html>
-              <html>
-              <head>
-                <style>
-                  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
-                  video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
-                </style>
-              </head>
-              <body>
-                <video id="iv" src="${src}" autoplay loop playsinline></video>
-                <script>
-                  const v = document.getElementById('iv');
-                  v.muted = false;
-                  v.volume = 1.0;
-                  v.play().catch(() => {});
-                </script>
-              </body>
-              </html>
-            `);
-            await videoPage.bringToFront().catch(() => {});
-            console.log('[VIDEO STAGE]: Opened 5-minute fullscreen intro video.');
 
             const page = await browser.newPage();
             await page.setViewport({ width: 1280, height: 720 });
@@ -266,6 +241,50 @@ jobs:
               styleInjected = true;
             }
 
+            async function openIntroTwiceTab() {
+              const src = localVideoUrl || 'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
+              videoPage = await browser.newPage();
+              await videoPage.setViewport({ width: 1280, height: 720 });
+              videoPage.on('console', (msg) => console.log('[INTRO CONSOLE]:', msg.text()));
+              await videoPage.setContent(`
+                <!doctype html>
+                <html>
+                <head>
+                  <style>
+                    html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
+                    video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
+                  </style>
+                </head>
+                <body>
+                  <video id="iv" src="${src}" autoplay playsinline></video>
+                  <script>
+                    const v = document.getElementById('iv');
+                    let plays = 0;
+                    v.muted = false;
+                    v.volume = 1.0;
+                    v.addEventListener('play', () => {
+                      if (v.currentTime < 0.5) {
+                        plays += 1;
+                        console.log('PLAY_COUNT_' + plays);
+                      }
+                    });
+                    v.addEventListener('ended', () => {
+                      if (plays < 2) {
+                        v.currentTime = 0;
+                        v.play().catch(() => {});
+                      } else {
+                        console.log('INTRO_2X_FINISHED');
+                      }
+                    });
+                    v.play().catch(() => {});
+                  </script>
+                </body>
+                </html>
+              `);
+              await videoPage.bringToFront().catch(() => {});
+              console.log('[VIDEO STAGE]: Opened intro video for 2 consecutive plays (10m).');
+            }
+
             async function softRecoverMatch() {
               for (const frame of page.frames()) {
                 await frame.evaluate(async () => {
@@ -301,17 +320,15 @@ jobs:
               await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
               console.log('Loaded URL:', page.url());
               await new Promise((r) => setTimeout(r, 4000));
-              await syncMatchPlayer(true, false);
+              await syncMatchPlayer(false, true);
+              await page.bringToFront().catch(() => {});
               await logPageDiagnostics();
             } catch (e) {
               console.log('Navigation error:', e.message);
             }
 
-            if (videoPage) {
-              await videoPage.bringToFront().catch(() => {});
-            }
-
-            let videoEnded = false;
+            let introStarted = false;
+            let introEnded = false;
             let lastProgressTime = -1;
             let stuckTicks = 0;
             let lowBufferTicks = 0;
@@ -323,11 +340,20 @@ jobs:
               try {
                 const elapsed = Date.now() - START_TS;
 
-                if (elapsed < VIDEO_DURATION_MS) {
-                  await syncMatchPlayer(true, false);
-                } else if (!videoEnded) {
-                  videoEnded = true;
-                  console.log('[VIDEO DONE]: Closing 5-minute video and unmuting FB match.');
+                if (elapsed < MATCH_FIRST_MS) {
+                  await syncMatchPlayer(false, false);
+                } else if (elapsed < MATCH_FIRST_MS + INTRO_TOTAL_MS) {
+                  if (!introStarted) {
+                    introStarted = true;
+                    await syncMatchPlayer(true, false);
+                    exec('pactl set-sink-mute virtual_speaker 1 || true');
+                    await openIntroTwiceTab();
+                  } else if (videoPage) {
+                    await videoPage.bringToFront().catch(() => {});
+                  }
+                } else if (!introEnded) {
+                  introEnded = true;
+                  console.log('[VIDEO DONE]: 2x intro finished, closing tab and unmuting FB match.');
                   if (videoPage) {
                     await videoPage.close().catch(() => {});
                     videoPage = null;
@@ -372,7 +398,8 @@ jobs:
                   return;
                 }
 
-                if (elapsed >= VIDEO_DURATION_MS) {
+                const inMatchUnmutedPhase = elapsed < MATCH_FIRST_MS || elapsed >= MATCH_FIRST_MS + INTRO_TOTAL_MS;
+                if (inMatchUnmutedPhase) {
                   if (maxReadyState <= 2) {
                     lowBufferTicks += 1;
                     console.log('[BUFFER-WARN]: low readyState =', maxReadyState, 'ticks =', lowBufferTicks);
@@ -390,7 +417,7 @@ jobs:
                   if (Math.abs(maxCurrentTime - lastProgressTime) < 0.15) {
                     stuckTicks += 1;
                     console.log('[WATCHDOG]: Stream stalled, stuckTicks =', stuckTicks, 'readyState =', maxReadyState);
-                    if (stuckTicks >= 4 && elapsed >= VIDEO_DURATION_MS) {
+                    if (stuckTicks >= 4 && inMatchUnmutedPhase) {
                       stuckTicks = 0;
                       await softRecoverMatch();
                     }
