@@ -53,11 +53,51 @@ jobs:
           pactl set-sink-mute virtual_speaker 0 || true
           pactl set-sink-volume virtual_speaker 100% || true
 
+          VIDEO_URL="https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4"
+          curl -fsSL "$VIDEO_URL" -o /tmp/intro_video.mp4 || true
+          ls -lh /tmp/intro_video.mp4 || echo "[WARN]: intro_video.mp4 download failed"
+
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
+          const { exec } = require('child_process');
+          const fs = require('fs');
+          const http = require('http');
 
           const TARGET_URL =
             'https://www.streamx.website/match?id=cricket-3-brisbane-heat-vs-adelaide-strikers&title=Brisbane%20Heat%20vs%20Adelaide%20Strikers';
+          const INTRO_DURATION_MS = 300 * 1000; // First 5 minutes (300s)
+          const START_TS = Date.now();
+
+          function startLocalVideoServer() {
+            const filePath = '/tmp/intro_video.mp4';
+            if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) return null;
+            const server = http.createServer((req, res) => {
+              const stat = fs.statSync(filePath);
+              const total = stat.size;
+              const range = req.headers.range;
+              if (range) {
+                const parts = range.replace(/bytes=/, '').split('-');
+                const start = parseInt(parts[0], 10);
+                const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
+                const chunkSize = (end - start) + 1;
+                res.writeHead(206, {
+                  'Content-Range': `bytes ${start}-${end}/${total}`,
+                  'Accept-Ranges': 'bytes',
+                  'Content-Length': chunkSize,
+                  'Content-Type': 'video/mp4'
+                });
+                fs.createReadStream(filePath, { start, end }).pipe(res);
+              } else {
+                res.writeHead(200, {
+                  'Content-Length': total,
+                  'Content-Type': 'video/mp4'
+                });
+                fs.createReadStream(filePath).pipe(res);
+              }
+            });
+            server.listen(18923, '127.0.0.1');
+            return 'http://127.0.0.1:18923/intro_video.mp4';
+          }
 
           async function clickTenSportsServer(page) {
             for (const frame of page.frames()) {
@@ -84,9 +124,9 @@ jobs:
             return false;
           }
 
-          async function enforcePlayerFullscreen(page) {
+          async function enforcePlayerFullscreen(page, muted, allowFullscreen) {
             for (const frame of page.frames()) {
-              await frame.evaluate(async () => {
+              await frame.evaluate(async (m, fsOk) => {
                 const styleId = 'streamx-clean-style';
                 if (!document.getElementById(styleId)) {
                   const style = document.createElement('style');
@@ -113,21 +153,23 @@ jobs:
                 }
 
                 for (const v of document.querySelectorAll('video')) {
-                  v.muted = false;
-                  v.volume = 1.0;
+                  v.muted = m;
+                  v.volume = m ? 0.0 : 1.0;
                   v.controls = false;
-                  if (!document.fullscreenElement && typeof v.requestFullscreen === 'function') {
+                  if (fsOk && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
                     await v.requestFullscreen().catch(() => {});
                   }
                   if (v.paused) {
                     await v.play().catch(() => {});
                   }
                 }
-              }).catch(() => {});
+              }, muted, allowFullscreen).catch(() => {});
             }
           }
 
           (async () => {
+            const localVideoUrl = startLocalVideoServer();
+
             const browser = await puppeteer.launch({
               headless: false,
               args: [
@@ -144,6 +186,36 @@ jobs:
               ]
             });
 
+            // 1. First 5 minutes: fullscreen intro video tab
+            const src =
+              localVideoUrl ||
+              'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
+            let introPage = await browser.newPage();
+            await introPage.setViewport({ width: 1280, height: 720 });
+            await introPage.setContent(`
+              <!doctype html>
+              <html>
+              <head>
+                <style>
+                  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
+                  video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
+                </style>
+              </head>
+              <body>
+                <video id="iv" src="${src}" autoplay loop playsinline></video>
+                <script>
+                  const v = document.getElementById('iv');
+                  v.muted = false;
+                  v.volume = 1.0;
+                  v.play().catch(() => {});
+                </script>
+              </body>
+              </html>
+            `);
+            await introPage.bringToFront().catch(() => {});
+            console.log('[INTRO]: Playing 5-minute intro video first.');
+
+            // 2. Load StreamX match in background (muted during first 5 min)
             const page = await browser.newPage();
             await page.setViewport({ width: 1280, height: 720 });
             await page.setUserAgent(
@@ -158,23 +230,44 @@ jobs:
             });
 
             let serverClicked = false;
-            for (let i = 0; i < 12 && !serverClicked; i++) {
+            for (let i = 0; i < 10 && !serverClicked; i++) {
               await new Promise((r) => setTimeout(r, 2000));
               serverClicked = await clickTenSportsServer(page);
             }
-            if (!serverClicked) {
-              console.log('[WARN]: Ten Sports HD button not found on initial scan.');
+            await enforcePlayerFullscreen(page, true, false);
+
+            if (introPage) {
+              await introPage.bringToFront().catch(() => {});
             }
 
-            await new Promise((r) => setTimeout(r, 4000));
-            await enforcePlayerFullscreen(page);
+            let introDone = false;
 
             setInterval(async () => {
-              if (!serverClicked) {
-                serverClicked = await clickTenSportsServer(page);
+              const elapsed = Date.now() - START_TS;
+
+              if (elapsed < INTRO_DURATION_MS) {
+                await enforcePlayerFullscreen(page, true, false);
+                if (introPage) await introPage.bringToFront().catch(() => {});
+              } else if (!introDone) {
+                introDone = true;
+                console.log('[INTRO DONE]: Switching to StreamX Ten Sports HD fullscreen.');
+                if (introPage) {
+                  await introPage.close().catch(() => {});
+                  introPage = null;
+                }
+                exec('pactl set-sink-mute virtual_speaker 0 && pactl set-sink-volume virtual_speaker 100% || true');
+                await page.bringToFront().catch(() => {});
+                if (!serverClicked) {
+                  serverClicked = await clickTenSportsServer(page);
+                }
+                await enforcePlayerFullscreen(page, false, true);
+              } else {
+                if (!serverClicked) {
+                  serverClicked = await clickTenSportsServer(page);
+                }
+                await enforcePlayerFullscreen(page, false, false);
               }
-              await enforcePlayerFullscreen(page);
-            }, 10000);
+            }, 8000);
 
             await new Promise(() => {});
           })();
@@ -225,8 +318,9 @@ jobs:
               [0:v]fps=20,\
               crop=1256:704:'12+8*sin(t/25)':'8+5*cos(t/30)',\
               scale=1280:720:flags=lanczos,setsar=1:1,\
-              eq=brightness=0.015:contrast=1.04:saturation=1.05,\
-              hue='h=2*sin(2*PI*t/45):s=1.04+0.02*sin(2*PI*t/70)',\
+              eq=brightness=0.02:contrast=1.08:saturation=1.14,\
+              hue='h=14+3*sin(2*PI*t/45):s=1.12+0.03*sin(2*PI*t/70)',\
+              colorbalance=rs=0.06:gs=-0.03:bs=0.08:rm=0.04:bm=-0.05,\
               noise=alls=2:allf=t,\
               unsharp=3:3:0.35:3:3:0.0,\
               format=rgba,setpts=PTS-STARTPTS[base];\
