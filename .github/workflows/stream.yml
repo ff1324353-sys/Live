@@ -54,14 +54,9 @@ jobs:
           pactl set-sink-mute virtual_speaker 1 || true
           pactl set-sink-volume virtual_speaker 100% || true
 
-          VIDEO_URL="https://www.bulkshare.cloud/t/5HyCaKZODH"
+          VIDEO_URL="https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4"
           curl -fsSL "$VIDEO_URL" -o /tmp/intro_video.mp4 || true
-          if [ ! -s /tmp/intro_video.mp4 ] || ! ffprobe -v error /tmp/intro_video.mp4 >/dev/null 2>&1; then
-            echo "[WARN]: intro_video.mp4 is not a valid direct mp4 yet; removing invalid file."
-            rm -f /tmp/intro_video.mp4
-          else
-            ls -lh /tmp/intro_video.mp4
-          fi
+          ls -lh /tmp/intro_video.mp4 || echo "[WARN]: intro_video.mp4 download failed"
 
           cat << 'EOF' > launch.js
           const puppeteer = require('puppeteer');
@@ -70,8 +65,8 @@ jobs:
           const http = require('http');
 
           const TARGET_URL = 'https://www.facebook.com/61582753613414/videos/1203780598797202/?rdid=yvASyvRChntCyasX#';
-          const INTRO_SRC_URL = 'https://www.bulkshare.cloud/t/5HyCaKZODH';
-          const VIDEO_DURATION_MS = 600 * 1000; // First 10 minutes (600s)
+          const INTRO_FALLBACK_URL = 'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
+          const VIDEO_DURATION_MS = 600 * 1000; // 5-min intro played twice (600s)
           const START_TS = Date.now();
 
           function startLocalVideoServer() {
@@ -159,35 +154,47 @@ jobs:
 
             let videoPage = null;
 
-            const src = localVideoUrl || INTRO_SRC_URL;
+            const src = localVideoUrl || INTRO_FALLBACK_URL;
             videoPage = await browser.newPage();
             await videoPage.setViewport({ width: 1280, height: 720 });
-            if (localVideoUrl) {
-              await videoPage.setContent(`
-                <!doctype html>
-                <html>
-                <head>
-                  <style>
-                    html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
-                    video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
-                  </style>
-                </head>
-                <body>
-                  <video id="iv" src="${src}" autoplay loop playsinline></video>
-                  <script>
-                    const v = document.getElementById('iv');
-                    v.muted = false;
-                    v.volume = 1.0;
-                    v.play().catch(() => {});
-                  </script>
-                </body>
-                </html>
-              `);
-            } else {
-              await videoPage.goto(src, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-            }
+            videoPage.on('console', (msg) => console.log('[INTRO CONSOLE]:', msg.text()));
+            await videoPage.setContent(`
+              <!doctype html>
+              <html>
+              <head>
+                <style>
+                  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
+                  video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
+                </style>
+              </head>
+              <body>
+                <video id="iv" src="${src}" autoplay playsinline></video>
+                <script>
+                  const v = document.getElementById('iv');
+                  let plays = 0;
+                  v.muted = false;
+                  v.volume = 1.0;
+                  v.addEventListener('play', () => {
+                    if (v.currentTime < 0.5) {
+                      plays += 1;
+                      console.log('INTRO_PLAY_COUNT_' + plays);
+                    }
+                  });
+                  v.addEventListener('ended', () => {
+                    if (plays < 2) {
+                      v.currentTime = 0;
+                      v.play().catch(() => {});
+                    } else {
+                      console.log('INTRO_2X_FINISHED');
+                    }
+                  });
+                  v.play().catch(() => {});
+                </script>
+              </body>
+              </html>
+            `);
             await videoPage.bringToFront().catch(() => {});
-            console.log('[VIDEO STAGE]: Opened 10-minute fullscreen intro video.');
+            console.log('[VIDEO STAGE]: Opened 5-min intro video to play 2x (10m total).');
 
             const page = await browser.newPage();
             await page.setViewport({ width: 1280, height: 720 });
@@ -337,7 +344,7 @@ jobs:
                   await syncMatchPlayer(true, false);
                 } else if (!videoEnded) {
                   videoEnded = true;
-                  console.log('[VIDEO DONE]: Closing 10-minute video and unmuting FB match.');
+                  console.log('[VIDEO DONE]: Closing 2x intro video and unmuting FB match.');
                   if (videoPage) {
                     await videoPage.close().catch(() => {});
                     videoPage = null;
