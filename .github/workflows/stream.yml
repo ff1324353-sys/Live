@@ -64,7 +64,7 @@ jobs:
           const fs = require('fs');
           const http = require('http');
 
-          const TARGET_URL = 'https://web.facebook.com/61595349003024/videos/3115970192077092/';
+          const TARGET_URL = 'https://web.facebook.com/61594547223853/videos/2691581381278177/?rdid=43QZbQzyyRv2C45H#';
           const VIDEO_DURATION_MS = 300 * 1000; // First 5 minutes (300s)
           const START_TS = Date.now();
 
