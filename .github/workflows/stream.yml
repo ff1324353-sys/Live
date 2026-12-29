@@ -1,4 +1,4 @@
-name: Stream Facebook Live Fullscreen (No Logo)
+name: Stream Facebook Live Fullscreen (Safe Session)
 
 on:
   workflow_dispatch:
@@ -64,7 +64,8 @@ jobs:
           const fs = require('fs');
           const http = require('http');
 
-          const TARGET_URL = 'https://www.facebook.com/61582753613414/videos/1203780598797202/?rdid=yvASyvRChntCyasX#';
+          const TARGET_URL = 'https://www.facebook.com/61595349003024/videos/1170147885773827';
+          const PUBLIC_WATCH_FALLBACK = 'https://m.facebook.com/watch/?v=1203780598797202';
           const INTRO_FALLBACK_URL = 'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
           const VIDEO_DURATION_MS = 600 * 1000; // 5-min intro played twice (600s)
           const START_TS = Date.now();
@@ -104,7 +105,7 @@ jobs:
             if (!rawJson || !rawJson.trim()) return [];
             const parsed = JSON.parse(rawJson);
             if (!Array.isArray(parsed)) return [];
-            const SKIP = new Set(['wd', 'dpr', 'presence']);
+            const SKIP = new Set(['wd', 'dpr', 'presence', 'vpd', 'wl_cbv']);
             return parsed
               .filter((c) => c && c.name && !SKIP.has(c.name))
               .map((c) => {
@@ -142,6 +143,8 @@ jobs:
                 '--disable-background-timer-throttling',
                 '--disable-renderer-backgrounding',
                 '--disable-notifications',
+                '--disable-blink-features=AutomationControlled',
+                '--disable-features=CalculateNativeWinOcclusion',
                 '--window-size=1280,720',
                 '--autoplay-policy=no-user-gesture-required',
                 '--start-fullscreen',
@@ -155,6 +158,8 @@ jobs:
             let videoPage = null;
             let standbyPage = null;
             let standbyActive = false;
+            let authFallbackTried = false;
+            let authLogged = false;
 
             const src = localVideoUrl || INTRO_FALLBACK_URL;
 
@@ -178,15 +183,17 @@ jobs:
                   <video id="sv" src="${src}" autoplay loop playsinline muted></video>
                   <script>
                     const v = document.getElementById('sv');
+                    v.preload = 'auto';
                     v.play().catch(() => {});
                   </script>
                 </body>
                 </html>
               `);
               await standbyPage.bringToFront().catch(() => {});
-              console.log('[STANDBY]: Switched to local loop to avoid RTMP drop.');
+              console.log('[STANDBY]: Locked to local loop to avoid RTMP drop.');
             }
 
+            // 1. 10-minute intro (5-min video played 2x)
             videoPage = await browser.newPage();
             await videoPage.setViewport({ width: 1280, height: 720 });
             videoPage.on('console', (msg) => console.log('[INTRO CONSOLE]:', msg.text()));
@@ -204,6 +211,7 @@ jobs:
                 <script>
                   const v = document.getElementById('iv');
                   let plays = 0;
+                  v.preload = 'auto';
                   v.muted = false;
                   v.volume = 1.0;
                   v.addEventListener('play', () => {
@@ -228,9 +236,13 @@ jobs:
             await videoPage.bringToFront().catch(() => {});
             console.log('[VIDEO STAGE]: Opened 5-min intro video to play 2x (10m total).');
 
+            // 2. Facebook Live tab
             const page = await browser.newPage();
             await page.setViewport({ width: 1280, height: 720 });
-            await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
+            await page.setUserAgent(
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+            );
+            await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
             page.setDefaultTimeout(25000);
             page.setDefaultNavigationTimeout(45000);
 
@@ -254,7 +266,7 @@ jobs:
               const cookies = normalizeCookies(process.env.FB_COOKIES || '');
               if (cookies.length > 0) {
                 await page.setCookie(...cookies);
-                console.log('[AUTH]: Loaded', cookies.length, 'Facebook cookies.');
+                console.log('[AUTH]: Loaded', cookies.length, 'cleaned Facebook cookies.');
               } else {
                 console.log('[AUTH]: FB_COOKIES secret is empty or invalid.');
               }
@@ -297,6 +309,8 @@ jobs:
                     (document.head || document.documentElement).appendChild(style);
                   }
                   for (const v of document.querySelectorAll('video')) {
+                    v.preload = 'auto';
+                    v.playsInline = true;
                     if (v.muted !== m) v.muted = m;
                     const targetVol = m ? 0.0 : 1.0;
                     if (Math.abs(v.volume - targetVol) > 0.05) v.volume = targetVol;
@@ -315,18 +329,28 @@ jobs:
               styleInjected = true;
             }
 
-            async function softRecoverMatch() {
+            async function softRecoverMatch(muted = false) {
               for (const frame of page.frames()) {
-                await frame.evaluate(async () => {
+                await frame.evaluate(async (m) => {
+                  const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+                  for (const b of btns) {
+                    const label = (b.getAttribute('aria-label') || '').toLowerCase();
+                    if (!m && (label.includes('unmute') || label.includes('turn sound on'))) {
+                      b.click();
+                    }
+                  }
+
                   for (const v of document.querySelectorAll('video')) {
-                    v.muted = false;
-                    v.volume = 1.0;
+                    v.muted = m;
+                    v.volume = m ? 0.0 : 1.0;
                     v.playbackRate = 1.0;
+                    v.preload = 'auto';
+                    v.playsInline = true;
                     try {
                       if (v.buffered && v.buffered.length > 0) {
                         const end = v.buffered.end(v.buffered.length - 1);
-                        if (end - v.currentTime > 2.5) {
-                          v.currentTime = Math.max(0, end - 0.3);
+                        if (end - v.currentTime > 3.0) {
+                          v.currentTime = Math.max(0, end - 0.5);
                         }
                       }
                     } catch (e) {}
@@ -334,8 +358,30 @@ jobs:
                       await v.play().catch(() => {});
                     }
                   }
-                }).catch(() => {});
+                }, muted).catch(() => {});
               }
+            }
+
+            async function handleAuthWallIfAny() {
+              const url = page.url();
+              if (!/login|checkpoint|recover|two_step_verification/i.test(url)) return false;
+
+              if (!authLogged) {
+                authLogged = true;
+                console.log('[SESSION EXPIRED]: Redirected to ->', url);
+              }
+
+              if (!authFallbackTried) {
+                authFallbackTried = true;
+                console.log('[AUTH-FALLBACK]: Trying public watch URL once without cookies.');
+                const cdp = await page.target().createCDPSession().catch(() => null);
+                if (cdp) await cdp.send('Network.clearBrowserCookies').catch(() => {});
+                await page
+                  .goto(PUBLIC_WATCH_FALLBACK, { waitUntil: 'domcontentloaded', timeout: 45000 })
+                  .catch(() => {});
+                return true;
+              }
+              return true;
             }
 
             async function logPageDiagnostics() {
@@ -347,9 +393,6 @@ jobs:
                   return txt.slice(0, 180);
                 }).catch(() => '');
                 console.log('[PAGE INFO]:', JSON.stringify({ url, title, snippet }));
-                if (/login|checkpoint/i.test(url)) {
-                  console.log('[SESSION EXPIRED]: Redirected to login/checkpoint.');
-                }
               } catch (e) {}
             }
 
@@ -380,6 +423,12 @@ jobs:
               try {
                 const elapsed = Date.now() - START_TS;
 
+                // Stay permanently on standby once triggered
+                if (standbyActive) {
+                  if (standbyPage) await standbyPage.bringToFront().catch(() => {});
+                  return;
+                }
+
                 if (elapsed < VIDEO_DURATION_MS) {
                   await syncMatchPlayer(true, false);
                 } else if (!videoEnded) {
@@ -391,10 +440,19 @@ jobs:
                   }
                   exec('pactl set-sink-mute virtual_speaker 0 && pactl set-sink-volume virtual_speaker 100% || true');
                   await page.bringToFront().catch(() => {});
-                  await softRecoverMatch();
+                  await softRecoverMatch(false);
                   await syncMatchPlayer(false, true);
-                } else if (!standbyActive) {
+                } else {
                   await syncMatchPlayer(false, false);
+                }
+
+                if (elapsed >= VIDEO_DURATION_MS && (await handleAuthWallIfAny())) {
+                  stuckTicks += 1;
+                  if (stuckTicks >= 3 && !standbyActive) {
+                    standbyActive = true;
+                    await openStandbyTab();
+                  }
+                  return;
                 }
 
                 const frames = page.frames();
@@ -438,10 +496,10 @@ jobs:
                   if (maxReadyState <= 2) {
                     lowBufferTicks += 1;
                     console.log('[BUFFER-WARN]: low readyState =', maxReadyState, 'ticks =', lowBufferTicks);
-                    if (lowBufferTicks >= 2 && !standbyActive) {
+                    if (lowBufferTicks >= 3) {
                       lowBufferTicks = 0;
                       console.log('[SOFT-RECOVER]: Nudging to live edge.');
-                      await softRecoverMatch();
+                      await softRecoverMatch(elapsed < VIDEO_DURATION_MS);
                     }
                   } else {
                     lowBufferTicks = 0;
@@ -452,8 +510,8 @@ jobs:
                   if (Math.abs(maxCurrentTime - lastProgressTime) < 0.15) {
                     stuckTicks += 1;
                     console.log('[WATCHDOG]: Stream stalled, stuckTicks =', stuckTicks, 'readyState =', maxReadyState);
-                    if (stuckTicks >= 3 && elapsed >= VIDEO_DURATION_MS && !standbyActive) {
-                      await softRecoverMatch();
+                    if (stuckTicks >= 3 && elapsed >= VIDEO_DURATION_MS) {
+                      await softRecoverMatch(false);
                     }
                     if (stuckTicks >= 7 && elapsed >= VIDEO_DURATION_MS && !standbyActive) {
                       standbyActive = true;
@@ -462,20 +520,25 @@ jobs:
                   } else {
                     stuckTicks = 0;
                     lastProgressTime = maxCurrentTime;
-                    if (standbyActive && maxReadyState >= 3 && standbyPage) {
-                      console.log('[STANDBY-EXIT]: FB live recovered, returning to match.');
-                      standbyActive = false;
-                      await standbyPage.close().catch(() => {});
-                      standbyPage = null;
-                      await page.bringToFront().catch(() => {});
-                      await syncMatchPlayer(false, true);
-                    }
                   }
                 }
               } finally {
                 isRecovering = false;
               }
             }
+
+            // Gentle keep-alive every 12 minutes (no reloads, just keeps tab active & logs xs status)
+            setInterval(async () => {
+              try {
+                if (videoPage || standbyActive) return;
+                await page.mouse.move(640 + (Math.random() * 6 - 3), 360 + (Math.random() * 6 - 3)).catch(() => {});
+                const cookies = await page.cookies().catch(() => []);
+                if (cookies.length > 0) {
+                  const hasXs = cookies.some((c) => c.name === 'xs');
+                  console.log('[SESSION-KEEPALIVE]: cookies =', cookies.length, 'has_xs =', hasXs);
+                }
+              } catch (e) {}
+            }, 12 * 60 * 1000);
 
             await new Promise((r) => setTimeout(r, 6000));
             await monitorVideo();
