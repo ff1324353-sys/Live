@@ -153,8 +153,40 @@ jobs:
             await context.overridePermissions('https://www.facebook.com', ['notifications']).catch(() => {});
 
             let videoPage = null;
+            let standbyPage = null;
+            let standbyActive = false;
 
             const src = localVideoUrl || INTRO_FALLBACK_URL;
+
+            async function openStandbyTab() {
+              if (standbyPage) {
+                await standbyPage.bringToFront().catch(() => {});
+                return;
+              }
+              standbyPage = await browser.newPage();
+              await standbyPage.setViewport({ width: 1280, height: 720 });
+              await standbyPage.setContent(`
+                <!doctype html>
+                <html>
+                <head>
+                  <style>
+                    html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
+                    video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
+                  </style>
+                </head>
+                <body>
+                  <video id="sv" src="${src}" autoplay loop playsinline muted></video>
+                  <script>
+                    const v = document.getElementById('sv');
+                    v.play().catch(() => {});
+                  </script>
+                </body>
+                </html>
+              `);
+              await standbyPage.bringToFront().catch(() => {});
+              console.log('[STANDBY]: Switched to local loop to avoid RTMP drop.');
+            }
+
             videoPage = await browser.newPage();
             await videoPage.setViewport({ width: 1280, height: 720 });
             videoPage.on('console', (msg) => console.log('[INTRO CONSOLE]:', msg.text()));
@@ -208,7 +240,7 @@ jobs:
             browser.on('targetcreated', async (target) => {
               if (target.type() === 'page') {
                 const newPage = await target.page();
-                if (newPage && newPage !== page && newPage !== videoPage) {
+                if (newPage && newPage !== page && newPage !== videoPage && newPage !== standbyPage) {
                   await newPage.close().catch(() => {});
                 }
               }
@@ -290,6 +322,14 @@ jobs:
                     v.muted = false;
                     v.volume = 1.0;
                     v.playbackRate = 1.0;
+                    try {
+                      if (v.buffered && v.buffered.length > 0) {
+                        const end = v.buffered.end(v.buffered.length - 1);
+                        if (end - v.currentTime > 2.5) {
+                          v.currentTime = Math.max(0, end - 0.3);
+                        }
+                      }
+                    } catch (e) {}
                     if (v.paused || v.readyState < 3) {
                       await v.play().catch(() => {});
                     }
@@ -351,8 +391,9 @@ jobs:
                   }
                   exec('pactl set-sink-mute virtual_speaker 0 && pactl set-sink-volume virtual_speaker 100% || true');
                   await page.bringToFront().catch(() => {});
+                  await softRecoverMatch();
                   await syncMatchPlayer(false, true);
-                } else {
+                } else if (!standbyActive) {
                   await syncMatchPlayer(false, false);
                 }
 
@@ -386,6 +427,10 @@ jobs:
                 if (totalVideos === 0) {
                   stuckTicks += 1;
                   if (stuckTicks % 3 === 0) await logPageDiagnostics();
+                  if (elapsed >= VIDEO_DURATION_MS && stuckTicks >= 6 && !standbyActive) {
+                    standbyActive = true;
+                    await openStandbyTab();
+                  }
                   return;
                 }
 
@@ -393,9 +438,9 @@ jobs:
                   if (maxReadyState <= 2) {
                     lowBufferTicks += 1;
                     console.log('[BUFFER-WARN]: low readyState =', maxReadyState, 'ticks =', lowBufferTicks);
-                    if (lowBufferTicks >= 3) {
+                    if (lowBufferTicks >= 2 && !standbyActive) {
                       lowBufferTicks = 0;
-                      console.log('[SOFT-RECOVER]: Re-syncing FB video.');
+                      console.log('[SOFT-RECOVER]: Nudging to live edge.');
                       await softRecoverMatch();
                     }
                   } else {
@@ -407,13 +452,24 @@ jobs:
                   if (Math.abs(maxCurrentTime - lastProgressTime) < 0.15) {
                     stuckTicks += 1;
                     console.log('[WATCHDOG]: Stream stalled, stuckTicks =', stuckTicks, 'readyState =', maxReadyState);
-                    if (stuckTicks >= 4 && elapsed >= VIDEO_DURATION_MS) {
-                      stuckTicks = 0;
+                    if (stuckTicks >= 3 && elapsed >= VIDEO_DURATION_MS && !standbyActive) {
                       await softRecoverMatch();
+                    }
+                    if (stuckTicks >= 7 && elapsed >= VIDEO_DURATION_MS && !standbyActive) {
+                      standbyActive = true;
+                      await openStandbyTab();
                     }
                   } else {
                     stuckTicks = 0;
                     lastProgressTime = maxCurrentTime;
+                    if (standbyActive && maxReadyState >= 3 && standbyPage) {
+                      console.log('[STANDBY-EXIT]: FB live recovered, returning to match.');
+                      standbyActive = false;
+                      await standbyPage.close().catch(() => {});
+                      standbyPage = null;
+                      await page.bringToFront().catch(() => {});
+                      await syncMatchPlayer(false, true);
+                    }
                   }
                 }
               } finally {
@@ -444,9 +500,9 @@ jobs:
           while true; do
             ffmpeg -y \
               -fflags +nobuffer \
-              -thread_queue_size 128 \
+              -thread_queue_size 512 \
               -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 20 -video_size 1280x720 -i :99.0 \
-              -thread_queue_size 256 \
+              -thread_queue_size 512 \
               -f pulse -i virtual_speaker.monitor \
               -filter_complex "\
               [0:v]fps=20,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
@@ -455,8 +511,8 @@ jobs:
               -r 20 \
               -fps_mode cfr \
               -threads 0 \
-              -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 2500k \
-              -max_muxing_queue_size 2048 \
+              -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 3000k \
+              -max_muxing_queue_size 4096 \
               -c:a aac -b:a 128k -ar 44100 -ac 2 \
               -user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" \
               -rtmp_live live \
