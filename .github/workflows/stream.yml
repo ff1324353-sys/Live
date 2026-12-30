@@ -42,7 +42,7 @@ jobs:
             && tar -xzf /tmp/ngrok.tgz -C /tmp \
             && [ -f /tmp/ngrok ]; then
             sudo mv /tmp/ngrok /usr/local/bin/ngrok
-            sudo chmod +x /usr/local/bin/ngrok
+            sudo chmod +x /tmp/ngrok
             echo "[OK]: ngrok installed"
           else
             echo "[WARN]: ngrok skipped (download/extract failed), using cloudflared."
@@ -66,9 +66,20 @@ jobs:
           sleep 2
           fluxbox > /tmp/fluxbox.log 2>&1 &
 
-          # 2. PulseAudio Virtual Speaker
+          # 2. PulseAudio Virtual Speaker (tsched=0 reduces runner dropouts)
+          mkdir -p ~/.config/pulse
+          cat > ~/.config/pulse/daemon.conf <<'EOF'
+          default-sample-format = s16le
+          default-sample-rate = 44100
+          alternate-sample-rate = 44100
+          default-sample-channels = 2
+          default-fragments = 4
+          default-fragment-size-msec = 25
+          exit-idle-time = -1
+          EOF
+
           pulseaudio --start --exit-idle-time=-1 --log-target=syslog || true
-          pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
+          pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" tsched=0 || true
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
           pactl set-sink-mute virtual_speaker 0 || true
@@ -110,8 +121,8 @@ jobs:
 
           echo "================================================================"
           if [ -n "$PUBLIC_URL" ]; then
-            echo ">>> MANUAL CONTROL LINK (OPEN ON PHONE) <<<"
-            echo "${PUBLIC_URL}/vnc.html"
+            echo ">>> MANUAL CONTROL LINK (OPEN ON PHONE, LANDSCAPE + SIDEBAR KEYBOARD) <<<"
+            echo "${PUBLIC_URL}/vnc.html?autoconnect=1&resize=scale"
             echo ">>> Wait ~15-30s if DNS says NXDOMAIN, then refresh <<<"
           else
             echo "[WARN]: No tunnel URL found in log."
@@ -141,26 +152,26 @@ jobs:
             sleep 15
           done
 
-          # 6. Start FFmpeg RTMP Loop (1280x720 @ 20fps)
+          # 6. Start FFmpeg RTMP Loop (1280x720 @ 20fps, synced audio)
           CLEAN_KEY=$(printf '%s' "${FB_KEY}" | tr -d '[:space:]')
           export RTMP_URL="rtmps://live-api-s.facebook.com:443/rtmp/${CLEAN_KEY}"
-          export PULSE_LATENCY_MSEC=60
+          export PULSE_LATENCY_MSEC=180
 
           while true; do
             ffmpeg -y \
-              -fflags +nobuffer \
-              -thread_queue_size 512 \
+              -fflags +nobuffer+genpts \
+              -thread_queue_size 1024 \
               -f x11grab -draw_mouse 0 -use_wallclock_as_timestamps 1 -framerate 20 -video_size 1280x720 -i :99.0 \
-              -thread_queue_size 512 \
-              -f pulse -i virtual_speaker.monitor \
+              -thread_queue_size 1024 \
+              -f pulse -fragment_size 4096 -i virtual_speaker.monitor \
               -filter_complex "\
               [0:v]fps=20,scale=1280:720:flags=bilinear,setsar=1:1,format=yuv420p,setpts=PTS-STARTPTS[v];\
-              [1:a]aresample=44100:async=1:min_comp=0.01:first_pts=0,asetpts=PTS-STARTPTS[a]" \
+              [1:a]aresample=async=1000:first_pts=0,asetpts=PTS-STARTPTS[a]" \
               -map "[v]" -map "[a]" \
               -r 20 \
               -fps_mode cfr \
               -threads 0 \
-              -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 3000k \
+              -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 3000k \
               -max_muxing_queue_size 4096 \
               -c:a aac -b:a 128k -ar 44100 -ac 2 \
               -rtmp_live live \
