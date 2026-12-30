@@ -37,22 +37,9 @@ jobs:
           chmod +x /tmp/cloudflared
           sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
 
-          # Install ngrok safely (never fail the workflow if ngrok download fails)
-          if wget -q https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -O /tmp/ngrok.tgz \
-            && tar -xzf /tmp/ngrok.tgz -C /tmp \
-            && [ -f /tmp/ngrok ]; then
-            sudo mv /tmp/ngrok /usr/local/bin/ngrok
-            sudo chmod +x /tmp/ngrok
-            echo "[OK]: ngrok installed"
-          else
-            echo "[WARN]: ngrok skipped (download/extract failed), using cloudflared."
-          fi
-          rm -f /tmp/ngrok.tgz
-
       - name: Start Virtual Display, noVNC Manual Control & Stream
         env:
           FB_KEY: ${{ secrets.FB_KEY }}
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
           set -euo pipefail
           if [ -z "${FB_KEY:-}" ]; then
@@ -93,31 +80,16 @@ jobs:
           # Verify local noVNC is serving HTTP 200
           curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html && echo "[OK]: Local noVNC ready on 127.0.0.1:6080"
 
-          # 4. Tunnel Setup (ngrok if token & binary exist, else cloudflared URL printed immediately)
+          # 4. Tunnel Setup (cloudflared HTTP/2)
           PUBLIC_URL=""
-
-          if [ -n "${NGROK_AUTHTOKEN:-}" ] && command -v ngrok >/dev/null 2>&1; then
-            ngrok config add-authtoken "${NGROK_AUTHTOKEN}" > /dev/null 2>&1 || true
-            ngrok http 127.0.0.1:6080 --log=stdout > /tmp/ngrok.log 2>&1 &
-            for i in $(seq 1 20); do
-              PUBLIC_URL=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -oE 'https://[a-zA-Z0-9.-]+\.ngrok(-free)?\.app' | head -n 1 || true)
-              if [ -n "$PUBLIC_URL" ]; then
-                break
-              fi
-              sleep 1
-            done
-          fi
-
-          if [ -z "$PUBLIC_URL" ]; then
-            cloudflared tunnel --url http://127.0.0.1:6080 --protocol http2 --no-autoupdate > /tmp/cf.log 2>&1 &
-            for i in $(seq 1 30); do
-              PUBLIC_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
-              if [ -n "$PUBLIC_URL" ] && grep -q "Registered tunnel connection" /tmp/cf.log; then
-                break
-              fi
-              sleep 1
-            done
-          fi
+          cloudflared tunnel --url http://127.0.0.1:6080 --protocol http2 --no-autoupdate > /tmp/cf.log 2>&1 &
+          for i in $(seq 1 30); do
+            PUBLIC_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+            if [ -n "$PUBLIC_URL" ] && grep -q "Registered tunnel connection" /tmp/cf.log; then
+              break
+            fi
+            sleep 1
+          done
 
           echo "================================================================"
           if [ -n "$PUBLIC_URL" ]; then
@@ -127,9 +99,6 @@ jobs:
           else
             echo "[WARN]: No tunnel URL found in log."
             tail -n 25 /tmp/cf.log || true
-            if [ -f /tmp/ngrok.log ]; then
-              tail -n 25 /tmp/ngrok.log || true
-            fi
           fi
           echo "================================================================"
 
