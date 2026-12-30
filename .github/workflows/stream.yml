@@ -95,10 +95,10 @@ jobs:
             --start-maximized \
             "${TARGET_URL}" > /dev/null 2>&1 &
 
-          # Wait 60 seconds for you to open the link, log in, and press play/fullscreen
-          echo "[INFO]: You have 60 seconds to open noVNC, log in to Facebook, and start the video..."
-          echo "[INFO]: (Stream starts automatically after 60s; you can keep adjusting via noVNC even while live.)"
-          sleep 60
+          # Wait 3 minutes (180 seconds) for you to open the link, log in, and press play/fullscreen
+          echo "[INFO]: You have 3 minutes (180s) to open noVNC, log in to Facebook, and start the video..."
+          echo "[INFO]: (Stream starts automatically after 180s; you can keep adjusting via noVNC even while live.)"
+          sleep 180
 
           # 6. Start FFmpeg RTMP Loop (No logo, 1280x720 @ 20fps)
           CLEAN_KEY=$(printf '%s' "${FB_KEY}" | tr -d '[:space:]')
