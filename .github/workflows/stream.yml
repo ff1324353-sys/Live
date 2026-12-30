@@ -1,4 +1,4 @@
-name: Stream Facebook Live (noVNC localhost.run)
+name: Stream Facebook Live (noVNC Clean Tunnel)
 
 on:
   workflow_dispatch:
@@ -32,6 +32,11 @@ jobs:
           sudo apt-get install -y /tmp/chrome.deb || sudo apt-get -f install -y
           rm -f /tmp/chrome.deb
 
+          # Install cloudflared
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+
       - name: Start Virtual Display, noVNC & Stream
         env:
           FB_KEY: ${{ secrets.FB_KEY }}
@@ -61,29 +66,28 @@ jobs:
           websockify --web=/usr/share/novnc/ 127.0.0.1:6080 localhost:5900 > /tmp/novnc.log 2>&1 &
           sleep 3
 
-          # Verify local 6080 is up
-          curl -sI http://127.0.0.1:6080/vnc.html | head -n 5 || true
-
-          # 4. Start localhost.run HTTPS Tunnel (with bore.pub backup)
-          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
-            -R 80:127.0.0.1:6080 nokey@localhost.run > /tmp/lhr.log 2>&1 &
-
-          LHR_URL=""
+          # 4. Start Tunnel (cloudflared primary, serveo fallback - skip admin.localhost.run)
+          cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+          TUNNEL_URL=""
           for i in $(seq 1 20); do
-            LHR_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(localhost\.run|lhr\.life)' /tmp/lhr.log | head -n 1 || true)
-            if [ -n "$LHR_URL" ]; then
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ] && grep -q "Registered tunnel connection" /tmp/cf.log; then
               break
             fi
             sleep 1
           done
 
           echo "================================================================"
-          if [ -n "$LHR_URL" ]; then
-            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER <<<"
-            echo "${LHR_URL}/vnc.html"
+          if [ -n "$TUNNEL_URL" ]; then
+            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (CLOUDFLARE) <<<"
+            echo "${TUNNEL_URL}/vnc.html"
           else
-            echo "[WARN]: localhost.run failed, dumping log:"
-            cat /tmp/lhr.log || true
+            echo "[WARN]: cloudflared not ready, trying serveo.net..."
+            ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:127.0.0.1:6080 serveo.net > /tmp/serveo.log 2>&1 &
+            sleep 6
+            SERVEO_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.serveo\.net' /tmp/serveo.log | head -n 1 || true)
+            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (SERVEO) <<<"
+            echo "${SERVEO_URL}/vnc.html"
           fi
           echo ">>> NO PASSWORD REQUIRED <<<"
           echo "================================================================"
