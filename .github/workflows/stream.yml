@@ -1,4 +1,4 @@
-name: Stream Facebook Live (noVNC Phone Control)
+name: Stream Facebook Live (noVNC Bore Tunnel)
 
 on:
   workflow_dispatch:
@@ -22,6 +22,7 @@ jobs:
             websockify \
             pulseaudio \
             fluxbox \
+            openssh-client \
             curl \
             wget \
             fonts-dejavu-core
@@ -31,10 +32,13 @@ jobs:
           sudo apt-get install -y /tmp/chrome.deb || sudo apt-get -f install -y
           rm -f /tmp/chrome.deb
 
-          # Install cloudflared for temporary public noVNC URL
-          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /tmp/cloudflared
-          chmod +x /tmp/cloudflared
-          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+          # Install bore CLI (reliable alternative to trycloudflare.com)
+          BORE_VER="v0.5.2"
+          wget -q "https://github.com/ekzhang/bore/releases/download/${BORE_VER}/bore-${BORE_VER}-x86_64-unknown-linux-musl.tar.gz" -O /tmp/bore.tar.gz
+          tar -xzf /tmp/bore.tar.gz -C /tmp
+          sudo mv /tmp/bore /usr/local/bin/bore
+          chmod +x /usr/local/bin/bore
+          rm -f /tmp/bore.tar.gz
 
       - name: Start Virtual Display, noVNC & Stream
         env:
@@ -72,13 +76,29 @@ jobs:
           websockify --web=/usr/share/novnc/ 6080 localhost:5900 > /dev/null 2>&1 &
           sleep 2
 
-          # 4. Start Cloudflare Tunnel & Print Link
-          cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
-          sleep 6
-          TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+          # 4. Start bore.pub Tunnel (with localhost.run fallback)
+          bore local 6080 --to bore.pub > /tmp/bore.log 2>&1 &
+          BORE_ADDR=""
+          for i in $(seq 1 12); do
+            BORE_ADDR=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n 1 || true)
+            if [ -n "$BORE_ADDR" ]; then
+              break
+            fi
+            sleep 1
+          done
+
           echo "================================================================"
-          echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER <<<"
-          echo "${TUNNEL_URL}/vnc.html"
+          if [ -n "$BORE_ADDR" ]; then
+            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (PRIMARY) <<<"
+            echo "http://${BORE_ADDR}/vnc.html"
+          else
+            echo "[WARN]: bore.pub did not respond, starting localhost.run fallback..."
+            ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:localhost:6080 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+            sleep 6
+            LHR_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(localhost\.run|lhr\.life)' /tmp/lhr.log | head -n 1 || true)
+            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (FALLBACK) <<<"
+            echo "${LHR_URL}/vnc.html"
+          fi
           echo ">>> PASSWORD: (Your VNC_PASS secret) <<<"
           echo "================================================================"
 
@@ -97,7 +117,6 @@ jobs:
 
           # Wait 3 minutes (180 seconds) for you to open the link, log in, and press play/fullscreen
           echo "[INFO]: You have 3 minutes (180s) to open noVNC, log in to Facebook, and start the video..."
-          echo "[INFO]: (Stream starts automatically after 180s; you can keep adjusting via noVNC even while live.)"
           sleep 180
 
           # 6. Start FFmpeg RTMP Loop (No logo, 1280x720 @ 20fps)
