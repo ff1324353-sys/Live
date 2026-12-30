@@ -37,11 +37,16 @@ jobs:
           chmod +x /tmp/cloudflared
           sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
 
-          # Install ngrok (used automatically if NGROK_AUTHTOKEN secret is set)
-          wget -q https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -O /tmp/ngrok.tgz
-          tar -xzf /tmp/ngrok.tgz -C /tmp
-          sudo mv /tmp/ngrok /usr/local/bin/ngrok
-          chmod +x /tmp/ngrok
+          # Install ngrok safely (never fail the workflow if ngrok download fails)
+          if wget -q https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -O /tmp/ngrok.tgz \
+            && tar -xzf /tmp/ngrok.tgz -C /tmp \
+            && [ -f /tmp/ngrok ]; then
+            sudo mv /tmp/ngrok /usr/local/bin/ngrok
+            sudo chmod +x /usr/local/bin/ngrok
+            echo "[OK]: ngrok installed"
+          else
+            echo "[WARN]: ngrok skipped (download/extract failed), using cloudflared."
+          fi
           rm -f /tmp/ngrok.tgz
 
       - name: Start Virtual Display, noVNC Manual Control & Stream
@@ -77,11 +82,11 @@ jobs:
           # Verify local noVNC is serving HTTP 200
           curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html && echo "[OK]: Local noVNC ready on 127.0.0.1:6080"
 
-          # 4. Tunnel Setup (ngrok if token exists, else cloudflared URL printed immediately)
+          # 4. Tunnel Setup (ngrok if token & binary exist, else cloudflared URL printed immediately)
           PUBLIC_URL=""
 
-          if [ -n "${NGROK_AUTHTOKEN:-}" ]; then
-            ngrok config add-authtoken "${NGROK_AUTHTOKEN}" > /dev/null 2>&1
+          if [ -n "${NGROK_AUTHTOKEN:-}" ] && command -v ngrok >/dev/null 2>&1; then
+            ngrok config add-authtoken "${NGROK_AUTHTOKEN}" > /dev/null 2>&1 || true
             ngrok http 127.0.0.1:6080 --log=stdout > /tmp/ngrok.log 2>&1 &
             for i in $(seq 1 20); do
               PUBLIC_URL=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -oE 'https://[a-zA-Z0-9.-]+\.ngrok(-free)?\.app' | head -n 1 || true)
