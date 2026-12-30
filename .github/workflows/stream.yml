@@ -1,4 +1,4 @@
-name: Stream Facebook Live Fullscreen (Safe Session)
+name: Stream Facebook Live (noVNC Phone Control)
 
 on:
   workflow_dispatch:
@@ -10,556 +10,101 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
       - name: Install Dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y software-properties-common || true
-          sudo add-apt-repository -y universe || true
-          sudo apt-get update
           sudo apt-get install -y \
             ffmpeg \
             xvfb \
+            x11vnc \
+            novnc \
+            websockify \
             pulseaudio \
-            alsa-utils \
-            fonts-dejavu-core \
+            fluxbox \
             curl \
-            wget
+            wget \
+            fonts-dejavu-core
 
-          npm install puppeteer
+          # Install Google Chrome
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb
+          sudo apt-get install -y /tmp/chrome.deb || sudo apt-get -f install -y
+          rm -f /tmp/chrome.deb
 
-      - name: Start Virtual Display & Stream
+          # Install cloudflared for temporary public noVNC URL
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+
+      - name: Start Virtual Display, noVNC & Stream
         env:
-          FB_COOKIES: ${{ secrets.FB_COOKIES }}
           FB_KEY: ${{ secrets.FB_KEY }}
+          VNC_PASS: ${{ secrets.VNC_PASS }}
         run: |
           set -euo pipefail
           if [ -z "${FB_KEY:-}" ]; then
             echo "[FATAL]: FB_KEY secret is empty."
             exit 1
           fi
+          if [ -z "${VNC_PASS:-}" ]; then
+            echo "[FATAL]: VNC_PASS secret is empty. Add VNC_PASS in GitHub Secrets."
+            exit 1
+          fi
 
+          # 1. Virtual Display (1280x720) & Window Manager
           Xvfb :99 -screen 0 1280x720x24 > /dev/null 2>&1 &
           export DISPLAY=:99
+          sleep 2
+          fluxbox > /dev/null 2>&1 &
 
+          # 2. PulseAudio Virtual Speaker
           pulseaudio --start --exit-idle-time=-1 --log-target=syslog || true
           pactl load-module module-null-sink sink_name=virtual_speaker sink_properties=device.description="Virtual_Speaker" || true
           pactl set-default-sink virtual_speaker || true
           pactl set-default-source virtual_speaker.monitor || true
-          pactl set-sink-mute virtual_speaker 1 || true
+          pactl set-sink-mute virtual_speaker 0 || true
           pactl set-sink-volume virtual_speaker 100% || true
 
-          VIDEO_URL="https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4"
-          curl -fsSL "$VIDEO_URL" -o /tmp/intro_video.mp4 || true
-          ls -lh /tmp/intro_video.mp4 || echo "[WARN]: intro_video.mp4 download failed"
+          # 3. Setup VNC Password & Start x11vnc + noVNC
+          mkdir -p ~/.vnc
+          x11vnc -storepasswd "${VNC_PASS}" ~/.vnc/passwd
+          x11vnc -display :99 -rfbauth ~/.vnc/passwd -rfbport 5900 -forever -shared -bg -quiet > /dev/null 2>&1
+          websockify --web=/usr/share/novnc/ 6080 localhost:5900 > /dev/null 2>&1 &
+          sleep 2
 
-          cat << 'EOF' > launch.js
-          const puppeteer = require('puppeteer');
-          const { exec } = require('child_process');
-          const fs = require('fs');
-          const http = require('http');
+          # 4. Start Cloudflare Tunnel & Print Link
+          cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+          sleep 6
+          TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+          echo "================================================================"
+          echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER <<<"
+          echo "${TUNNEL_URL}/vnc.html"
+          echo ">>> PASSWORD: (Your VNC_PASS secret) <<<"
+          echo "================================================================"
 
-          const TARGET_URL = 'https://web.facebook.com/61595990616851/videos/1831197141308123/';
-          const PUBLIC_WATCH_FALLBACK = 'https://m.facebook.com/watch/?v=1203780598797202';
-          const INTRO_FALLBACK_URL = 'https://www.image2url.com/r2/default/videos/1798028071773-616c3f8f-edf6-4a4b-b834-ff55e16c0bdc.mp4';
-          const VIDEO_DURATION_MS = 600 * 1000; // 5-min intro played twice (600s)
-          const START_TS = Date.now();
+          # 5. Open Google Chrome to Facebook Live target
+          TARGET_URL="https://www.facebook.com/61582753613414/videos/1203780598797202/?rdid=yvASyvRChntCyasX#"
+          google-chrome \
+            --no-sandbox \
+            --disable-setuid-sandbox \
+            --disable-dev-shm-usage \
+            --disable-gpu \
+            --autoplay-policy=no-user-gesture-required \
+            --window-size=1280,720 \
+            --window-position=0,0 \
+            --start-maximized \
+            "${TARGET_URL}" > /dev/null 2>&1 &
 
-          function startLocalVideoServer() {
-            const filePath = '/tmp/intro_video.mp4';
-            if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) return null;
-            const server = http.createServer((req, res) => {
-              const stat = fs.statSync(filePath);
-              const total = stat.size;
-              const range = req.headers.range;
-              if (range) {
-                const parts = range.replace(/bytes=/, '').split('-');
-                const start = parseInt(parts[0], 10);
-                const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
-                const chunkSize = (end - start) + 1;
-                res.writeHead(206, {
-                  'Content-Range': `bytes ${start}-${end}/${total}`,
-                  'Accept-Ranges': 'bytes',
-                  'Content-Length': chunkSize,
-                  'Content-Type': 'video/mp4'
-                });
-                fs.createReadStream(filePath, { start, end }).pipe(res);
-              } else {
-                res.writeHead(200, {
-                  'Content-Length': total,
-                  'Content-Type': 'video/mp4'
-                });
-                fs.createReadStream(filePath).pipe(res);
-              }
-            });
-            server.listen(18923, '127.0.0.1');
-            return 'http://127.0.0.1:18923/intro_video.mp4';
-          }
+          # Wait 60 seconds for you to open the link, log in, and press play/fullscreen
+          echo "[INFO]: You have 60 seconds to open noVNC, log in to Facebook, and start the video..."
+          echo "[INFO]: (Stream starts automatically after 60s; you can keep adjusting via noVNC even while live.)"
+          sleep 60
 
-          function normalizeCookies(rawJson) {
-            if (!rawJson || !rawJson.trim()) return [];
-            const parsed = JSON.parse(rawJson);
-            if (!Array.isArray(parsed)) return [];
-            const SKIP = new Set(['wd', 'dpr', 'presence', 'vpd', 'wl_cbv']);
-            return parsed
-              .filter((c) => c && c.name && !SKIP.has(c.name))
-              .map((c) => {
-                const cookie = {
-                  name: c.name,
-                  value: c.value,
-                  domain: c.domain || '.facebook.com',
-                  path: c.path || '/',
-                  httpOnly: Boolean(c.httpOnly),
-                  secure: Boolean(c.secure)
-                };
-                if (c.expirationDate) {
-                  cookie.expires = Math.floor(Number(c.expirationDate));
-                }
-                if (c.sameSite) {
-                  const s = String(c.sameSite).toLowerCase();
-                  if (s === 'no_restriction' || s === 'none') cookie.sameSite = 'None';
-                  else if (s === 'lax') cookie.sameSite = 'Lax';
-                  else if (s === 'strict') cookie.sameSite = 'Strict';
-                }
-                return cookie;
-              });
-          }
-
-          (async () => {
-            const localVideoUrl = startLocalVideoServer();
-
-            const browser = await puppeteer.launch({
-              headless: false,
-              args: [
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-gpu',
-                '--disable-dev-shm-usage',
-                '--disable-background-timer-throttling',
-                '--disable-renderer-backgrounding',
-                '--disable-notifications',
-                '--disable-blink-features=AutomationControlled',
-                '--disable-features=CalculateNativeWinOcclusion',
-                '--window-size=1280,720',
-                '--autoplay-policy=no-user-gesture-required',
-                '--start-fullscreen',
-                '--block-new-web-contents'
-              ]
-            });
-
-            const context = browser.defaultBrowserContext();
-            await context.overridePermissions('https://www.facebook.com', ['notifications']).catch(() => {});
-
-            let videoPage = null;
-            let standbyPage = null;
-            let standbyActive = false;
-            let authFallbackTried = false;
-            let authLogged = false;
-
-            const src = localVideoUrl || INTRO_FALLBACK_URL;
-
-            async function openStandbyTab() {
-              if (standbyPage) {
-                await standbyPage.bringToFront().catch(() => {});
-                return;
-              }
-              standbyPage = await browser.newPage();
-              await standbyPage.setViewport({ width: 1280, height: 720 });
-              await standbyPage.setContent(`
-                <!doctype html>
-                <html>
-                <head>
-                  <style>
-                    html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
-                    video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
-                  </style>
-                </head>
-                <body>
-                  <video id="sv" src="${src}" autoplay loop playsinline muted></video>
-                  <script>
-                    const v = document.getElementById('sv');
-                    v.preload = 'auto';
-                    v.play().catch(() => {});
-                  </script>
-                </body>
-                </html>
-              `);
-              await standbyPage.bringToFront().catch(() => {});
-              console.log('[STANDBY]: Locked to local loop to avoid RTMP drop.');
-            }
-
-            // 1. 10-minute intro (5-min video played 2x)
-            videoPage = await browser.newPage();
-            await videoPage.setViewport({ width: 1280, height: 720 });
-            videoPage.on('console', (msg) => console.log('[INTRO CONSOLE]:', msg.text()));
-            await videoPage.setContent(`
-              <!doctype html>
-              <html>
-              <head>
-                <style>
-                  html, body { margin:0; padding:0; width:1280px; height:720px; overflow:hidden; background:#000; }
-                  video { position:fixed; inset:0; width:1280px; height:720px; object-fit:cover; background:#000; }
-                </style>
-              </head>
-              <body>
-                <video id="iv" src="${src}" autoplay playsinline></video>
-                <script>
-                  const v = document.getElementById('iv');
-                  let plays = 0;
-                  v.preload = 'auto';
-                  v.muted = false;
-                  v.volume = 1.0;
-                  v.addEventListener('play', () => {
-                    if (v.currentTime < 0.5) {
-                      plays += 1;
-                      console.log('INTRO_PLAY_COUNT_' + plays);
-                    }
-                  });
-                  v.addEventListener('ended', () => {
-                    if (plays < 2) {
-                      v.currentTime = 0;
-                      v.play().catch(() => {});
-                    } else {
-                      console.log('INTRO_2X_FINISHED');
-                    }
-                  });
-                  v.play().catch(() => {});
-                </script>
-              </body>
-              </html>
-            `);
-            await videoPage.bringToFront().catch(() => {});
-            console.log('[VIDEO STAGE]: Opened 5-min intro video to play 2x (10m total).');
-
-            // 2. Facebook Live tab
-            const page = await browser.newPage();
-            await page.setViewport({ width: 1280, height: 720 });
-            await page.setUserAgent(
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-            );
-            await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
-            page.setDefaultTimeout(25000);
-            page.setDefaultNavigationTimeout(45000);
-
-            page.on('console', (msg) => console.log('[PAGE CONSOLE]:', msg.text()));
-            page.on('pageerror', (err) => console.log('[PAGE ERROR]:', err.message));
-
-            browser.on('targetcreated', async (target) => {
-              if (target.type() === 'page') {
-                const newPage = await target.page();
-                if (newPage && newPage !== page && newPage !== videoPage && newPage !== standbyPage) {
-                  await newPage.close().catch(() => {});
-                }
-              }
-            });
-
-            await page.evaluateOnNewDocument(() => {
-              window.open = function () { return null; };
-            });
-
-            try {
-              const cookies = normalizeCookies(process.env.FB_COOKIES || '');
-              if (cookies.length > 0) {
-                await page.setCookie(...cookies);
-                console.log('[AUTH]: Loaded', cookies.length, 'cleaned Facebook cookies.');
-              } else {
-                console.log('[AUTH]: FB_COOKIES secret is empty or invalid.');
-              }
-            } catch (e) {
-              console.log('[AUTH ERROR]: Failed to parse/set FB_COOKIES ->', e.message);
-            }
-
-            let styleInjected = false;
-
-            async function syncMatchPlayer(muted, allowFullscreen) {
-              for (const frame of page.frames()) {
-                await frame.evaluate(async (m, fsOk, injectStyle) => {
-                  window.open = function () { return null; };
-                  const styleId = 'fb-fullscreen-only-style';
-                  if (injectStyle && !document.getElementById(styleId)) {
-                    const style = document.createElement('style');
-                    style.id = styleId;
-                    style.textContent = `
-                      html, body {
-                        margin: 0 !important;
-                        padding: 0 !important;
-                        width: 1280px !important;
-                        height: 720px !important;
-                        overflow: hidden !important;
-                        background: #000 !important;
-                      }
-                      video {
-                        position: fixed !important;
-                        top: 0 !important;
-                        left: 0 !important;
-                        width: 1280px !important;
-                        height: 720px !important;
-                        max-width: 1280px !important;
-                        max-height: 1280px !important;
-                        z-index: 2147483647 !important;
-                        background: #000 !important;
-                        object-fit: contain !important;
-                      }
-                    `;
-                    (document.head || document.documentElement).appendChild(style);
-                  }
-                  for (const v of document.querySelectorAll('video')) {
-                    v.preload = 'auto';
-                    v.playsInline = true;
-                    if (v.muted !== m) v.muted = m;
-                    const targetVol = m ? 0.0 : 1.0;
-                    if (Math.abs(v.volume - targetVol) > 0.05) v.volume = targetVol;
-                    if (v.playbackRate !== 1.0) v.playbackRate = 1.0;
-                    v.controls = false;
-                    v.disablePictureInPicture = true;
-                    if (fsOk && !document.fullscreenElement && typeof v.requestFullscreen === 'function') {
-                      await v.requestFullscreen().catch(() => {});
-                    }
-                    if (v.paused || v.ended) {
-                      await v.play().catch(() => {});
-                    }
-                  }
-                }, muted, allowFullscreen, !styleInjected).catch(() => {});
-              }
-              styleInjected = true;
-            }
-
-            async function softRecoverMatch(muted = false) {
-              for (const frame of page.frames()) {
-                await frame.evaluate(async (m) => {
-                  const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
-                  for (const b of btns) {
-                    const label = (b.getAttribute('aria-label') || '').toLowerCase();
-                    if (!m && (label.includes('unmute') || label.includes('turn sound on'))) {
-                      b.click();
-                    }
-                  }
-
-                  for (const v of document.querySelectorAll('video')) {
-                    v.muted = m;
-                    v.volume = m ? 0.0 : 1.0;
-                    v.playbackRate = 1.0;
-                    v.preload = 'auto';
-                    v.playsInline = true;
-                    try {
-                      if (v.buffered && v.buffered.length > 0) {
-                        const end = v.buffered.end(v.buffered.length - 1);
-                        if (end - v.currentTime > 3.0) {
-                          v.currentTime = Math.max(0, end - 0.5);
-                        }
-                      }
-                    } catch (e) {}
-                    if (v.paused || v.readyState < 3) {
-                      await v.play().catch(() => {});
-                    }
-                  }
-                }, muted).catch(() => {});
-              }
-            }
-
-            async function handleAuthWallIfAny() {
-              const url = page.url();
-              if (!/login|checkpoint|recover|two_step_verification/i.test(url)) return false;
-
-              if (!authLogged) {
-                authLogged = true;
-                console.log('[SESSION EXPIRED]: Redirected to ->', url);
-              }
-
-              if (!authFallbackTried) {
-                authFallbackTried = true;
-                console.log('[AUTH-FALLBACK]: Trying public watch URL once without cookies.');
-                const cdp = await page.target().createCDPSession().catch(() => null);
-                if (cdp) await cdp.send('Network.clearBrowserCookies').catch(() => {});
-                await page
-                  .goto(PUBLIC_WATCH_FALLBACK, { waitUntil: 'domcontentloaded', timeout: 45000 })
-                  .catch(() => {});
-                return true;
-              }
-              return true;
-            }
-
-            async function logPageDiagnostics() {
-              try {
-                const title = await page.title().catch(() => '');
-                const url = page.url();
-                const snippet = await page.evaluate(() => {
-                  const txt = (document.body && document.body.innerText) ? document.body.innerText.replace(/\s+/g, ' ').trim() : '';
-                  return txt.slice(0, 180);
-                }).catch(() => '');
-                console.log('[PAGE INFO]:', JSON.stringify({ url, title, snippet }));
-              } catch (e) {}
-            }
-
-            console.log('Navigating to Facebook Live video...');
-            try {
-              await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
-              console.log('Loaded URL:', page.url());
-              await new Promise((r) => setTimeout(r, 4000));
-              await syncMatchPlayer(true, false);
-              await logPageDiagnostics();
-            } catch (e) {
-              console.log('Navigation error:', e.message);
-            }
-
-            if (videoPage) {
-              await videoPage.bringToFront().catch(() => {});
-            }
-
-            let videoEnded = false;
-            let lastProgressTime = -1;
-            let stuckTicks = 0;
-            let lowBufferTicks = 0;
-            let isRecovering = false;
-
-            async function monitorVideo() {
-              if (isRecovering) return;
-              isRecovering = true;
-              try {
-                const elapsed = Date.now() - START_TS;
-
-                // Stay permanently on standby once triggered
-                if (standbyActive) {
-                  if (standbyPage) await standbyPage.bringToFront().catch(() => {});
-                  return;
-                }
-
-                if (elapsed < VIDEO_DURATION_MS) {
-                  await syncMatchPlayer(true, false);
-                } else if (!videoEnded) {
-                  videoEnded = true;
-                  console.log('[VIDEO DONE]: Closing 2x intro video and unmuting FB match.');
-                  if (videoPage) {
-                    await videoPage.close().catch(() => {});
-                    videoPage = null;
-                  }
-                  exec('pactl set-sink-mute virtual_speaker 0 && pactl set-sink-volume virtual_speaker 100% || true');
-                  await page.bringToFront().catch(() => {});
-                  await softRecoverMatch(false);
-                  await syncMatchPlayer(false, true);
-                } else {
-                  await syncMatchPlayer(false, false);
-                }
-
-                if (elapsed >= VIDEO_DURATION_MS && (await handleAuthWallIfAny())) {
-                  stuckTicks += 1;
-                  if (stuckTicks >= 3 && !standbyActive) {
-                    standbyActive = true;
-                    await openStandbyTab();
-                  }
-                  return;
-                }
-
-                const frames = page.frames();
-                let maxCurrentTime = -1;
-                let maxReadyState = 0;
-                let totalVideos = 0;
-
-                for (let i = 0; i < frames.length; i++) {
-                  const info = await frames[i].evaluate((frameIdx) => {
-                    const videos = Array.from(document.querySelectorAll('video'));
-                    return {
-                      frameIdx,
-                      videos: videos.length,
-                      paused: videos.map((v) => v.paused),
-                      muted: videos.map((v) => v.muted),
-                      currentTimes: videos.map((v) => Number((v.currentTime || 0).toFixed(2))),
-                      readyStates: videos.map((v) => v.readyState)
-                    };
-                  }, i).catch((e) => ({ frameIdx: i, err: e.message }));
-
-                  console.log('[PLAYER SYNC]:', JSON.stringify(info));
-
-                  if (info && info.videos > 0) {
-                    totalVideos += info.videos;
-                    for (const ct of info.currentTimes || []) if (ct > maxCurrentTime) maxCurrentTime = ct;
-                    for (const rs of info.readyStates || []) if (rs > maxReadyState) maxReadyState = rs;
-                  }
-                }
-
-                if (totalVideos === 0) {
-                  stuckTicks += 1;
-                  if (stuckTicks % 3 === 0) await logPageDiagnostics();
-                  if (elapsed >= VIDEO_DURATION_MS && stuckTicks >= 6 && !standbyActive) {
-                    standbyActive = true;
-                    await openStandbyTab();
-                  }
-                  return;
-                }
-
-                if (elapsed >= VIDEO_DURATION_MS) {
-                  if (maxReadyState <= 2) {
-                    lowBufferTicks += 1;
-                    console.log('[BUFFER-WARN]: low readyState =', maxReadyState, 'ticks =', lowBufferTicks);
-                    if (lowBufferTicks >= 3) {
-                      lowBufferTicks = 0;
-                      console.log('[SOFT-RECOVER]: Nudging to live edge.');
-                      await softRecoverMatch(elapsed < VIDEO_DURATION_MS);
-                    }
-                  } else {
-                    lowBufferTicks = 0;
-                  }
-                }
-
-                if (maxCurrentTime >= 0) {
-                  if (Math.abs(maxCurrentTime - lastProgressTime) < 0.15) {
-                    stuckTicks += 1;
-                    console.log('[WATCHDOG]: Stream stalled, stuckTicks =', stuckTicks, 'readyState =', maxReadyState);
-                    if (stuckTicks >= 3 && elapsed >= VIDEO_DURATION_MS) {
-                      await softRecoverMatch(false);
-                    }
-                    if (stuckTicks >= 7 && elapsed >= VIDEO_DURATION_MS && !standbyActive) {
-                      standbyActive = true;
-                      await openStandbyTab();
-                    }
-                  } else {
-                    stuckTicks = 0;
-                    lastProgressTime = maxCurrentTime;
-                  }
-                }
-              } finally {
-                isRecovering = false;
-              }
-            }
-
-            // Gentle keep-alive every 12 minutes (no reloads, just keeps tab active & logs xs status)
-            setInterval(async () => {
-              try {
-                if (videoPage || standbyActive) return;
-                await page.mouse.move(640 + (Math.random() * 6 - 3), 360 + (Math.random() * 6 - 3)).catch(() => {});
-                const cookies = await page.cookies().catch(() => []);
-                if (cookies.length > 0) {
-                  const hasXs = cookies.some((c) => c.name === 'xs');
-                  console.log('[SESSION-KEEPALIVE]: cookies =', cookies.length, 'has_xs =', hasXs);
-                }
-              } catch (e) {}
-            }, 12 * 60 * 1000);
-
-            await new Promise((r) => setTimeout(r, 6000));
-            await monitorVideo();
-            setInterval(monitorVideo, 8000);
-
-            await new Promise(() => {});
-          })();
-          EOF
-
-          node launch.js > launch.log 2>&1 &
-          sleep 22
-          echo "=== LAUNCH.JS LOGS ==="
-          cat launch.log || true
-          echo "======================"
-
+          # 6. Start FFmpeg RTMP Loop (No logo, 1280x720 @ 20fps)
           CLEAN_KEY=$(printf '%s' "${FB_KEY}" | tr -d '[:space:]')
           export RTMP_URL="rtmps://live-api-s.facebook.com:443/rtmp/${CLEAN_KEY}"
           export PULSE_LATENCY_MSEC=60
 
-          cat << 'FFEOF' > run_stream.sh
-          #!/usr/bin/env bash
           while true; do
             ffmpeg -y \
               -fflags +nobuffer \
@@ -577,7 +122,6 @@ jobs:
               -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 40 -keyint_min 40 -sc_threshold 0 -b:v 1500k -minrate 1200k -maxrate 1800k -bufsize 3000k \
               -max_muxing_queue_size 4096 \
               -c:a aac -b:a 128k -ar 44100 -ac 2 \
-              -user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" \
               -rtmp_live live \
               -flvflags no_duration_filesize \
               -f flv "${RTMP_URL}" || true
@@ -585,7 +129,3 @@ jobs:
             echo "Stream ended or dropped, reconnecting in ${WAIT_SEC}s..."
             sleep "${WAIT_SEC}"
           done
-          FFEOF
-          chmod +x run_stream.sh
-
-          bash run_stream.sh
