@@ -1,4 +1,4 @@
-name: Stream Facebook Live (noVNC Clean Tunnel)
+name: Stream Facebook Live (Manual Control)
 
 on:
   workflow_dispatch:
@@ -22,9 +22,9 @@ jobs:
             websockify \
             pulseaudio \
             fluxbox \
-            openssh-client \
             curl \
             wget \
+            unzip \
             fonts-dejavu-core
 
           # Install Google Chrome
@@ -37,9 +37,17 @@ jobs:
           chmod +x /tmp/cloudflared
           sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
 
-      - name: Start Virtual Display, noVNC & Stream
+          # Install ngrok (used automatically if NGROK_AUTHTOKEN secret is set)
+          wget -q https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -O /tmp/ngrok.tgz
+          tar -xzf /tmp/ngrok.tgz -C /tmp
+          sudo mv /tmp/ngrok /usr/local/bin/ngrok
+          chmod +x /usr/local/bin/ngrok
+          rm -f /tmp/ngrok.tgz
+
+      - name: Start Virtual Display, noVNC Manual Control & Stream
         env:
           FB_KEY: ${{ secrets.FB_KEY }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
           set -euo pipefail
           if [ -z "${FB_KEY:-}" ]; then
@@ -48,10 +56,10 @@ jobs:
           fi
 
           # 1. Virtual Display (1280x720) & Window Manager
-          Xvfb :99 -screen 0 1280x720x24 > /dev/null 2>&1 &
+          Xvfb :99 -screen 0 1280x720x24 > /tmp/xvfb.log 2>&1 &
           export DISPLAY=:99
           sleep 2
-          fluxbox > /dev/null 2>&1 &
+          fluxbox > /tmp/fluxbox.log 2>&1 &
 
           # 2. PulseAudio Virtual Speaker
           pulseaudio --start --exit-idle-time=-1 --log-target=syslog || true
@@ -61,35 +69,52 @@ jobs:
           pactl set-sink-mute virtual_speaker 0 || true
           pactl set-sink-volume virtual_speaker 100% || true
 
-          # 3. Start x11vnc (NO PASSWORD) + noVNC on 127.0.0.1:6080
-          x11vnc -display :99 -nopw -rfbport 5900 -forever -shared -bg -quiet > /tmp/x11vnc.log 2>&1
+          # 3. Start x11vnc (no password for quick phone access) + noVNC
+          x11vnc -display :99 -nopw -rfbport 5900 -forever -shared -bg -quiet > /tmp/x11vnc.log 2>&1 || true
           websockify --web=/usr/share/novnc/ 127.0.0.1:6080 localhost:5900 > /tmp/novnc.log 2>&1 &
-          sleep 3
+          sleep 2
 
-          # 4. Start Tunnel (cloudflared primary, serveo fallback - skip admin.localhost.run)
-          cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
-          TUNNEL_URL=""
-          for i in $(seq 1 20); do
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ] && grep -q "Registered tunnel connection" /tmp/cf.log; then
-              break
-            fi
-            sleep 1
-          done
+          # Verify local noVNC is serving HTTP 200
+          curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html && echo "[OK]: Local noVNC ready on 127.0.0.1:6080"
+
+          # 4. Tunnel Setup (ngrok primary if token exists, cloudflared verified fallback)
+          PUBLIC_URL=""
+
+          if [ -n "${NGROK_AUTHTOKEN:-}" ]; then
+            ngrok config add-authtoken "${NGROK_AUTHTOKEN}" > /dev/null 2>&1
+            ngrok http 127.0.0.1:6080 --log=stdout > /tmp/ngrok.log 2>&1 &
+            for i in $(seq 1 20); do
+              PUBLIC_URL=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -oE 'https://[a-zA-Z0-9.-]+\.ngrok(-free)?\.app' | head -n 1 || true)
+              if [ -n "$PUBLIC_URL" ]; then
+                break
+              fi
+              sleep 1
+            done
+          fi
+
+          if [ -z "$PUBLIC_URL" ]; then
+            cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+            for i in $(seq 1 25); do
+              CANDIDATE=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+              if [ -n "$CANDIDATE" ] && curl -fsS -m 3 "${CANDIDATE}/vnc.html" > /dev/null 2>&1; then
+                PUBLIC_URL="$CANDIDATE"
+                break
+              fi
+              sleep 1
+            done
+          fi
 
           echo "================================================================"
-          if [ -n "$TUNNEL_URL" ]; then
-            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (CLOUDFLARE) <<<"
-            echo "${TUNNEL_URL}/vnc.html"
+          if [ -n "$PUBLIC_URL" ]; then
+            echo ">>> MANUAL CONTROL LINK (OPEN ON PHONE) <<<"
+            echo "${PUBLIC_URL}/vnc.html"
           else
-            echo "[WARN]: cloudflared not ready, trying serveo.net..."
-            ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:127.0.0.1:6080 serveo.net > /tmp/serveo.log 2>&1 &
-            sleep 6
-            SERVEO_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.serveo\.net' /tmp/serveo.log | head -n 1 || true)
-            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (SERVEO) <<<"
-            echo "${SERVEO_URL}/vnc.html"
+            echo "[WARN]: No public tunnel passed HTTP verification."
+            echo "--- /tmp/cf.log ---"
+            tail -n 25 /tmp/cf.log || true
+            echo "--- /tmp/ngrok.log ---"
+            tail -n 25 /tmp/ngrok.log || true
           fi
-          echo ">>> NO PASSWORD REQUIRED <<<"
           echo "================================================================"
 
           # 5. Open Google Chrome to Facebook Live target
@@ -103,13 +128,15 @@ jobs:
             --window-size=1280,720 \
             --window-position=0,0 \
             --start-maximized \
-            "${TARGET_URL}" > /dev/null 2>&1 &
+            "${TARGET_URL}" > /tmp/chrome.log 2>&1 &
 
-          # Wait 3 minutes (180 seconds) for you to open the link, log in, and press play/fullscreen
-          echo "[INFO]: You have 3 minutes (180s) to open noVNC, log in to Facebook, and start the video..."
-          sleep 180
+          # Wait 3 minutes (180s) for manual login, unmute, play & fullscreen
+          for sec in $(seq 180 -15 15); do
+            echo "[MANUAL CONTROL]: ${sec}s remaining to log in & set fullscreen..."
+            sleep 15
+          done
 
-          # 6. Start FFmpeg RTMP Loop (No logo, 1280x720 @ 20fps)
+          # 6. Start FFmpeg RTMP Loop (1280x720 @ 20fps)
           CLEAN_KEY=$(printf '%s' "${FB_KEY}" | tr -d '[:space:]')
           export RTMP_URL="rtmps://live-api-s.facebook.com:443/rtmp/${CLEAN_KEY}"
           export PULSE_LATENCY_MSEC=60
