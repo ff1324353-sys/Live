@@ -1,4 +1,4 @@
-name: Stream Facebook Live (noVNC No Password)
+name: Stream Facebook Live (noVNC localhost.run)
 
 on:
   workflow_dispatch:
@@ -32,14 +32,6 @@ jobs:
           sudo apt-get install -y /tmp/chrome.deb || sudo apt-get -f install -y
           rm -f /tmp/chrome.deb
 
-          # Install bore CLI
-          BORE_VER="v0.5.2"
-          wget -q "https://github.com/ekzhang/bore/releases/download/${BORE_VER}/bore-${BORE_VER}-x86_64-unknown-linux-musl.tar.gz" -O /tmp/bore.tar.gz
-          tar -xzf /tmp/bore.tar.gz -C /tmp
-          sudo mv /tmp/bore /usr/local/bin/bore
-          chmod +x /usr/local/bin/bore
-          rm -f /tmp/bore.tar.gz
-
       - name: Start Virtual Display, noVNC & Stream
         env:
           FB_KEY: ${{ secrets.FB_KEY }}
@@ -64,33 +56,34 @@ jobs:
           pactl set-sink-mute virtual_speaker 0 || true
           pactl set-sink-volume virtual_speaker 100% || true
 
-          # 3. Start x11vnc (NO PASSWORD) + noVNC
-          x11vnc -display :99 -nopw -rfbport 5900 -forever -shared -bg -quiet > /dev/null 2>&1
-          websockify --web=/usr/share/novnc/ 6080 localhost:5900 > /dev/null 2>&1 &
-          sleep 2
+          # 3. Start x11vnc (NO PASSWORD) + noVNC on 127.0.0.1:6080
+          x11vnc -display :99 -nopw -rfbport 5900 -forever -shared -bg -quiet > /tmp/x11vnc.log 2>&1
+          websockify --web=/usr/share/novnc/ 127.0.0.1:6080 localhost:5900 > /tmp/novnc.log 2>&1 &
+          sleep 3
 
-          # 4. Start bore.pub Tunnel (with localhost.run fallback)
-          bore local 6080 --to bore.pub > /tmp/bore.log 2>&1 &
-          BORE_ADDR=""
-          for i in $(seq 1 12); do
-            BORE_ADDR=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n 1 || true)
-            if [ -n "$BORE_ADDR" ]; then
+          # Verify local 6080 is up
+          curl -sI http://127.0.0.1:6080/vnc.html | head -n 5 || true
+
+          # 4. Start localhost.run HTTPS Tunnel (with bore.pub backup)
+          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
+            -R 80:127.0.0.1:6080 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+
+          LHR_URL=""
+          for i in $(seq 1 20); do
+            LHR_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(localhost\.run|lhr\.life)' /tmp/lhr.log | head -n 1 || true)
+            if [ -n "$LHR_URL" ]; then
               break
             fi
             sleep 1
           done
 
           echo "================================================================"
-          if [ -n "$BORE_ADDR" ]; then
-            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (PRIMARY) <<<"
-            echo "http://${BORE_ADDR}/vnc.html"
-          else
-            echo "[WARN]: bore.pub did not respond, starting localhost.run fallback..."
-            ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:localhost:6080 nokey@localhost.run > /tmp/lhr.log 2>&1 &
-            sleep 6
-            LHR_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(localhost\.run|lhr\.life)' /tmp/lhr.log | head -n 1 || true)
-            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER (FALLBACK) <<<"
+          if [ -n "$LHR_URL" ]; then
+            echo ">>> OPEN THIS LINK ON YOUR PHONE BROWSER <<<"
             echo "${LHR_URL}/vnc.html"
+          else
+            echo "[WARN]: localhost.run failed, dumping log:"
+            cat /tmp/lhr.log || true
           fi
           echo ">>> NO PASSWORD REQUIRED <<<"
           echo "================================================================"
