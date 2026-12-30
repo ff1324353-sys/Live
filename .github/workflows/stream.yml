@@ -41,7 +41,7 @@ jobs:
           wget -q https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -O /tmp/ngrok.tgz
           tar -xzf /tmp/ngrok.tgz -C /tmp
           sudo mv /tmp/ngrok /usr/local/bin/ngrok
-          chmod +x /usr/local/bin/ngrok
+          chmod +x /tmp/ngrok
           rm -f /tmp/ngrok.tgz
 
       - name: Start Virtual Display, noVNC Manual Control & Stream
@@ -77,7 +77,7 @@ jobs:
           # Verify local noVNC is serving HTTP 200
           curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html && echo "[OK]: Local noVNC ready on 127.0.0.1:6080"
 
-          # 4. Tunnel Setup (ngrok primary if token exists, cloudflared verified fallback)
+          # 4. Tunnel Setup (ngrok if token exists, else cloudflared URL printed immediately)
           PUBLIC_URL=""
 
           if [ -n "${NGROK_AUTHTOKEN:-}" ]; then
@@ -93,11 +93,10 @@ jobs:
           fi
 
           if [ -z "$PUBLIC_URL" ]; then
-            cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
-            for i in $(seq 1 25); do
-              CANDIDATE=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
-              if [ -n "$CANDIDATE" ] && curl -fsS -m 3 "${CANDIDATE}/vnc.html" > /dev/null 2>&1; then
-                PUBLIC_URL="$CANDIDATE"
+            cloudflared tunnel --url http://127.0.0.1:6080 --protocol http2 --no-autoupdate > /tmp/cf.log 2>&1 &
+            for i in $(seq 1 30); do
+              PUBLIC_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+              if [ -n "$PUBLIC_URL" ] && grep -q "Registered tunnel connection" /tmp/cf.log; then
                 break
               fi
               sleep 1
@@ -108,12 +107,13 @@ jobs:
           if [ -n "$PUBLIC_URL" ]; then
             echo ">>> MANUAL CONTROL LINK (OPEN ON PHONE) <<<"
             echo "${PUBLIC_URL}/vnc.html"
+            echo ">>> Wait ~15-30s if DNS says NXDOMAIN, then refresh <<<"
           else
-            echo "[WARN]: No public tunnel passed HTTP verification."
-            echo "--- /tmp/cf.log ---"
+            echo "[WARN]: No tunnel URL found in log."
             tail -n 25 /tmp/cf.log || true
-            echo "--- /tmp/ngrok.log ---"
-            tail -n 25 /tmp/ngrok.log || true
+            if [ -f /tmp/ngrok.log ]; then
+              tail -n 25 /tmp/ngrok.log || true
+            fi
           fi
           echo "================================================================"
 
